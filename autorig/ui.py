@@ -39,6 +39,10 @@ class AutoRigSettings(PropertyGroup):
         name="Weight Smoothing", default=6.0, min=0.0, max=40.0, step=1.0,
         description="Laplacian passes over the skin weights. Higher is softer "
                     "but can bleed influences across a joint")
+    widget_scale: FloatProperty(
+        name="Control Size", default=1.0, min=0.3, max=3.0, step=10,
+        description="Size of the control gizmos. Raise it if the handles are "
+                    "hard to click on a small screen")
     hop_limit: FloatProperty(
         name="Weight Reach (bone hops)", default=1.0, min=1.0, max=3.0, step=1.0,
         description="How far along the skeleton a bone may reach. 1 keeps the "
@@ -75,6 +79,7 @@ class AUTORIG_OT_rig(Operator):
                 sel, name=s.armature_name, clear_existing=s.clear_existing,
                 hop_limit=int(s.hop_limit),
                 smooth_iterations=int(s.smooth_iterations),
+                widget_scale=float(s.widget_scale),
                 verbose=True)
         except Exception as exc:      # noqa: BLE001 - surface it to the user
             import traceback
@@ -126,6 +131,57 @@ def _version():
     return __version__
 
 
+class AUTORIG_OT_widget_scale(Operator):
+    """Resize the control gizmos on the selected rig"""
+    bl_idname = "autorig.widget_scale"
+    bl_label = "Resize Controls"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        from . import widgets as wgt
+        arm = context.object if context.object and context.object.type == "ARMATURE" \
+            else next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
+        if arm is None:
+            self.report({"ERROR"}, "No armature")
+            return {"CANCELLED"}
+        scale = context.scene.autorig.widget_scale
+        wgt.assign_widgets(arm, float(arm.get("autorig_height", 1.7)),
+                           size_multiplier=scale, verbose=False)
+        self.report({"INFO"}, f"Control gizmos scaled to {scale:.2f}x")
+        return {"FINISHED"}
+
+
+class AUTORIG_OT_select_controls(Operator):
+    """Select every control bone, so the whole figure can be moved at once"""
+    bl_idname = "autorig.select_controls"
+    bl_label = "Select Controls"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        arm = context.object if context.object and context.object.type == "ARMATURE" \
+            else next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
+        if arm is None:
+            self.report({"ERROR"}, "No armature")
+            return {"CANCELLED"}
+        # the armature has to be the active object before entering Pose Mode
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        for ob in context.scene.objects:
+            ob.select_set(ob is arm)
+        context.view_layer.objects.active = arm
+        bpy.ops.object.mode_set(mode="POSE")
+        for pb in arm.pose.bones:
+            want = pb.name.startswith("CTRL_")
+            # selection lives on PoseBone in Blender 4.2+/5.x and on Bone in
+            # older releases; support both rather than pinning one version
+            if hasattr(pb, "select"):
+                pb.select = want
+            else:                                    # pragma: no cover
+                pb.bone.select = want
+        self.report({"INFO"}, "Selected all CTRL_ bones")
+        return {"FINISHED"}
+
+
 class AUTORIG_PT_panel(Panel):
     bl_label = "Auto-Rig"
     bl_idname = "AUTORIG_PT_panel"
@@ -147,11 +203,16 @@ class AUTORIG_PT_panel(Panel):
         col.prop(s, "align_blender")
         col.prop(s, "hop_limit")
         col.prop(s, "smooth_iterations")
+        col.prop(s, "widget_scale")
 
         layout.separator()
         row = layout.row()
         row.scale_y = 1.6
         row.operator("autorig.rig", icon="ARMATURE_DATA")
+
+        row = layout.row(align=True)
+        row.operator("autorig.widget_scale", icon="FULLSCREEN_ENTER")
+        row.operator("autorig.select_controls", icon="RESTRICT_SELECT_OFF")
 
         rep = _report(context)
         if not rep:
@@ -204,7 +265,8 @@ class AUTORIG_PT_panel(Panel):
             op.value = 0.0
 
 
-classes = (AutoRigSettings, AUTORIG_OT_rig, AUTORIG_OT_ikfk, AUTORIG_PT_panel)
+classes = (AutoRigSettings, AUTORIG_OT_rig, AUTORIG_OT_ikfk,
+           AUTORIG_OT_widget_scale, AUTORIG_OT_select_controls, AUTORIG_PT_panel)
 
 
 def register():

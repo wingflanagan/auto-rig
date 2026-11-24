@@ -514,3 +514,131 @@ def test_rest_pose_holds_on_unevenly_sampled_mesh():
     drift = _rest_drift(body)
     assert drift < 0.002, f"mesh is {drift * 1000:.1f} mm off at rest"
     return f"duplicated verts, rest drift {drift * 1000:.3f} mm"
+
+
+# ---------------------------------------------------------------------------
+# control gizmos
+# ---------------------------------------------------------------------------
+
+def _find_layer_collection(coll):
+    stack = [bpy.context.view_layer.layer_collection]
+    while stack:
+        lc = stack.pop()
+        if lc.collection is coll:
+            return lc
+        stack.extend(lc.children)
+    return None
+
+
+def test_every_control_has_a_gizmo():
+    """Each control must carry a custom shape, or it is a bare bone again.
+
+    Bare bones are the reason the rig was hard to pose: they are thin, they sit
+    inside the mesh, and there is nothing obvious to click.  A custom shape is
+    what makes a control visible and grabbable.
+    """
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    controls = [b.name for b in arm.data.bones if b.name.startswith("CTRL_")]
+    assert len(controls) == 9, controls
+    for name in controls:
+        pb = arm.pose.bones[name]
+        assert pb.custom_shape is not None, f"{name} has no custom shape"
+        assert pb.use_custom_shape_bone_size is False, \
+            f"{name} scales its gizmo by bone length (pole targets would vanish)"
+        assert pb.custom_shape_scale_xyz[0] > 0.02, \
+            f"{name} gizmo is too small to click ({pb.custom_shape_scale_xyz[0]:.3f})"
+    assert arm.show_in_front is True, "controls must draw over the mesh to be clickable"
+    return f"{len(controls)} controls with gizmos, drawn in front"
+
+
+def test_gizmo_objects_are_hidden_but_present():
+    """Widget objects must not clutter the scene, the outliner or a render."""
+    body, _ = make_humanoid_object()
+    rig(body)
+    coll = bpy.data.collections.get("AUTORIG_Widgets")
+    assert coll is not None, "widget collection missing"
+    assert coll.hide_viewport and coll.hide_render, "widget collection not hidden"
+    lc = _find_layer_collection(coll)
+    assert lc is not None and lc.exclude, "widget collection not excluded"
+    for obj in coll.objects:
+        assert obj.type == "MESH"
+        assert len(obj.data.vertices) > 0, obj.name
+        assert obj.hide_render and obj.hide_select, obj.name
+        # a gizmo must live only in the widget collection, never loose in the scene
+        assert [c.name for c in obj.users_collection] == [coll.name], obj.users_collection
+    return f"{len(coll.objects)} widget objects, hidden and excluded"
+
+
+def test_gizmo_shapes_are_distinct_per_role():
+    """Hands, feet, pole targets and the root must not share one shape."""
+    body, _ = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    root = arm.pose.bones["CTRL_root"].custom_shape
+    hand = arm.pose.bones["CTRL_hand.L"].custom_shape
+    foot = arm.pose.bones["CTRL_foot.L"].custom_shape
+    pole = arm.pose.bones["CTRL_knee.L"].custom_shape
+    names = {root.name, hand.name, foot.name, pole.name}
+    assert len(names) == 4, f"roles share shapes: {names}"
+    return ", ".join(sorted(names))
+
+
+def test_rigging_twice_does_not_duplicate_widgets():
+    body, _ = make_humanoid_object()
+    rig(body)
+    first = set(bpy.data.objects.keys())
+    rig(body)
+    widget_names = [n for n in bpy.data.objects.keys() if n.startswith("WGT-")]
+    assert len(widget_names) == len(set(widget_names)), widget_names
+    colls = [c.name for c in bpy.data.collections if c.name.startswith("AUTORIG")]
+    assert len(colls) == len(set(colls)) == 1, colls
+    coll = bpy.data.collections["AUTORIG_Widgets"]
+    names = [o.name for o in coll.objects]
+    assert len(names) == len(set(names)), names
+    return f"{len(coll.objects)} widget objects, no duplicates"
+
+
+def test_gizmos_survive_save_and_reload():
+    """The shapes are object pointers, so a save/reload round-trip must keep them."""
+    import tempfile, os
+    body, _ = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    before = {pb.name: pb.custom_shape.name for pb in arm.pose.bones if pb.custom_shape}
+    path = os.path.join(tempfile.mkdtemp(), "wgt_roundtrip.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    after = {pb.name: pb.custom_shape.name for pb in arm.pose.bones if pb.custom_shape}
+    assert after == before, f"gizmos changed across save/reload: {before} -> {after}"
+    coll = bpy.data.collections.get("AUTORIG_Widgets")
+    assert coll is not None and coll.hide_viewport
+    return f"{len(after)} gizmos survived reload"
+
+
+def test_widget_scale_operator_resizes():
+    body, _ = make_humanoid_object()
+    import autorig
+    autorig.register()
+    try:
+        for ob in bpy.context.scene.objects:
+            ob.select_set(ob is body)
+        bpy.context.view_layer.objects.active = body
+        assert bpy.ops.autorig.rig() == {"FINISHED"}
+        arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+        before = arm.pose.bones["CTRL_hand.L"].custom_shape_scale_xyz[0]
+        bpy.context.scene.autorig.widget_scale = 2.0
+        assert bpy.ops.autorig.widget_scale() == {"FINISHED"}
+        after = arm.pose.bones["CTRL_hand.L"].custom_shape_scale_xyz[0]
+        assert after > before * 1.8, f"scale did not apply: {before} -> {after}"
+        # and selecting controls selects only controls
+        bpy.ops.autorig.select_controls()
+        sel = [pb.name for pb in arm.pose.bones if getattr(pb, "select", False)]
+        assert sel and all(n.startswith("CTRL_") for n in sel), sel
+        assert len(sel) == 9, sel
+    finally:
+        autorig.unregister()
+    return f"resize {before:.2f} -> {after:.2f}, 9 controls selectable"

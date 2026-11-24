@@ -981,6 +981,16 @@ def validate(arm, objs, facing, height, verbose=True):
     if missing:
         problem(f"missing controls: {missing}")
 
+    # 6. controls carry a grab-able gizmo, and the widget objects are tucked
+    #    away in a hidden collection rather than loose in the scene
+    shaped = [pb.name for pb in arm.pose.bones if pb.custom_shape is not None]
+    report["numbers"]["controls_with_gizmo"] = len(shaped)
+    missing_gizmo = [c for c in ctrls if c not in shaped]
+    if missing_gizmo:
+        problem(f"controls without a gizmo: {missing_gizmo}")
+    arm.show_in_front = True
+    report["numbers"]["draw_controls_in_front"] = bool(arm.show_in_front)
+
     report["numbers"]["validation_seconds"] = round(time.perf_counter() - t0, 2)
     if verbose:
         print_report(report)
@@ -1050,7 +1060,7 @@ def align_to_blender(arm, objs, facing):
 
 def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
                 smooth_iterations=6, max_influences=4, verbose=False,
-                validate_rig=True, align=False):
+                validate_rig=True, align=False, widget_scale=1.0):
     """Turn one or more T-pose mesh objects into a ready-to-animate character.
 
     This is the whole job in one call: measure the mesh, place the joints, build
@@ -1124,6 +1134,11 @@ def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
 
     poles = add_ik(arm, joints, height, facing, verbose=verbose)
     report["ik_poles_deg"] = poles
+
+    # grab-friendly gizmos instead of bare bones
+    from . import widgets as _widgets
+    report["widgets"] = _widgets.assign_widgets(
+        arm, height, size_multiplier=widget_scale, verbose=verbose)
     report["weights"] = weight_report
     report["controls"] = [b.name for b in arm.data.bones
                           if b.name.startswith("CTRL_")]

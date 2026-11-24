@@ -28,13 +28,18 @@ pelvis → spine → spine1 → chest → neck → head
 and nine controls, all non-deforming, so posing never deforms the mesh by
 accident:
 
-| control | what it does |
-| --- | --- |
-| `CTRL_root` | moves the whole character |
-| `CTRL_hand.L/R` | IK target for the wrist — drag to place the hand |
-| `CTRL_elbow.L/R` | pole target — swings which way the elbow bends |
-| `CTRL_foot.L/R` | IK target for the ankle — drag to place the foot |
-| `CTRL_knee.L/R` | pole target — swings which way the knee bends |
+| control | gizmo | what it does |
+| --- | --- | --- |
+| `CTRL_root` | orange box around the pelvis | moves the whole character |
+| `CTRL_hand.L/R` | ring + arrow at the wrist | IK target — drag to place the hand |
+| `CTRL_foot.L/R` | ring + post at the ankle | IK target — drag to place the foot |
+| `CTRL_elbow.L/R` | diamond beside the elbow | pole — swings which way the elbow bends |
+| `CTRL_knee.L/R` | diamond beside the knee | pole — swings which way the knee bends |
+
+Controls are **not bare bones**: each one draws a custom gizmo, so there is a
+large, obvious thing to click instead of a thin bone buried in the mesh. Gizmos
+draw **in front of the mesh**, so the character body never steals the click.
+Size them with **Control Size** in the panel if they are hard to grab.
 
 Spine, neck, head, clavicles, hands and toes are FK: rotate them directly.
 
@@ -122,6 +127,9 @@ shows what it measured and anything it had to fall back on.
 
 **Then animate:**
 
+0. Tip: **Select Controls** in the panel selects all nine controls at once, so
+   you can grab the whole figure without hunting for bones.
+
 1. Select the armature, enter **Pose Mode**.
 2. Drag `CTRL_hand.*` / `CTRL_foot.*` to place hands and feet; the limbs follow.
 3. Move `CTRL_elbow.*` / `CTRL_knee.*` to change which way a joint bends.
@@ -192,6 +200,21 @@ reach, elbow/knee bend direction, re-rigging, two meshes on one skeleton, a
 missing arm, stray vertices, and add-on registration.
 
 ---
+
+## If the controls look wrong
+
+- **Controls appear as plain bones, no boxes/arrows.** Check that
+  **Object Data Properties → Viewport Display → In Front** is on for the
+  armature (the rigger sets it), and that Overlays
+  (`Shift+Alt+Z`) are enabled. The gizmos come from the object collection
+  `AUTORIG_Widgets`, which is hidden and excluded on purpose — that is the same
+  arrangement Blender's own Rigify uses; custom bone shapes still draw from a
+  hidden collection.
+- **Gizmos too small/large.** Panel → **Control Size**, then
+  **Resize Controls**.
+- **You want the gizmo objects visible in the outliner.** Un-exclude
+  `AUTORIG_Widgets` in the outliner filter. They are set `hide_render` so they
+  never appear in a render or export.
 
 ## Known limits
 

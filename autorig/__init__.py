@@ -21,7 +21,7 @@ tested and reused outside Blender.
 
 from . import geometry
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 RIGGING_AVAILABLE = False
 _IMPORT_ERROR = None
@@ -62,7 +62,7 @@ def analyse(objs=None):
 bl_info = {
     "name": "Auto-Rig: T-pose Humanoid",
     "author": "Codewhale",
-    "version": (0, 2, 0),
+    "version": (0, 3, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Auto-Rig",
     "description": "One-click IK/FK rig for a T-pose humanoid, robust to "

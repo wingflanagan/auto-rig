@@ -181,10 +181,34 @@ deform_the_mesh` reproduces the original defect if the calibration is ever
 reverted — verified by re-introducing the old code, which the test catches
 (18.4° twist, 22.6 mm drift on a synthetic character; 257 mm on the real one).
 
-## 6. What "verified" means here
+## 6. Control gizmos (custom bone shapes)
 
-- 28 Blender tests and 13 pure-geometry tests, all passing, including a
-  regression test that fails if the rig ever deforms the mesh at rest again.
+Bare bones are a bad grab target, so every control gets a custom shape: a box
+frame for the root, rings + arrows on the hands and feet, diamonds on the pole
+targets.
+
+Two details that are easy to get wrong:
+
+- **Custom shapes are drawn in BONE space, where +Y runs along the bone.** The
+  first version of the root widget used +Z for "up"; because `CTRL_root`'s bone
+  points up, +Z is horizontal in its local frame and the arrow lay on its side.
+  The root box also needed a `custom_shape_translation` offset, since
+  `CTRL_root`'s head is on the floor — without it the box was a cage around the
+  feet instead of a handle on the body.
+- **Widget objects live in a hidden, excluded collection** (`AUTORIG_Widgets`),
+  matching Rigify exactly: `collection.hide_viewport`, `collection.hide_render`,
+  `layer_collection.exclude`. Custom shapes still draw; the objects stay out of
+  the outliner, renders and exports.
+
+`use_custom_shape_bone_size` is off, so a gizmo is a fixed physical size. Bone-
+length-relative sizing would make the pole targets (short bones) invisible.
+
+## 7. What "verified" means here
+
+- 34 Blender tests and 13 pure-geometry tests, all passing, including a
+  regression test that fails if the rig ever deforms the mesh at rest again,
+  and tests that every control carries a gizmo and that gizmos survive a
+  save/reload round-trip.
 - The reference AI asset rigged end to end: 164,025 vertices, 22 deform bones,
   9 controls, IK error ≤ 0.03 mm, IK/FK switch releases the chain (8.7 cm hand,
   15.1 cm foot), spine rotation moves the mesh 0.43 m, rest-pose mesh drift
