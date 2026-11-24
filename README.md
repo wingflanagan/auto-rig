@@ -60,11 +60,21 @@ It builds and installs the add-on into Blender, enables it, and saves your
 preferences. Restart Blender if the tab does not appear. Uses `$AUTORIG_BLENDER`
 or `$BLENDER` if set, otherwise finds Blender automatically.
 
+**Updating is the same command.** It rebuilds the zip from source first, so it
+always installs the code that is on disk — never a stale `dist/` artifact.
+
+> **A running Blender does not pick up new code.** Reinstalling replaces files,
+> but Blender keeps the module it already loaded in memory; disabling and
+> re-enabling the add-on does *not* reload it either. After updating, restart
+> Blender (or run the reload snippet the installer prints). The panel header
+> shows the version (`Auto-Rig v0.2.0`), so you can always see which build is
+> actually loaded.
+
 Or install by hand:
 
-1. `./scripts/build_addon.py` → creates `dist/autorig-0.1.0.zip`
+1. `./scripts/build_addon.py` → creates `dist/autorig-0.2.0.zip`
 2. In Blender: **Edit → Preferences → Add-ons → ⌄ (top right) → Install from Disk…**
-3. Pick `dist/autorig-0.1.0.zip`, then tick the checkbox next to
+3. Pick `dist/autorig-0.2.0.zip`, then tick the checkbox next to
    **Auto-Rig: T-pose Humanoid**.
 
 Then open the **3D Viewport**, press **N**, and choose the **Auto-Rig** tab.

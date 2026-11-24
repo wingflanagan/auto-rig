@@ -121,6 +121,11 @@ class AUTORIG_OT_ikfk(Operator):
         return {"FINISHED"}
 
 
+def _version():
+    from . import __version__
+    return __version__
+
+
 class AUTORIG_PT_panel(Panel):
     bl_label = "Auto-Rig"
     bl_idname = "AUTORIG_PT_panel"
@@ -131,6 +136,10 @@ class AUTORIG_PT_panel(Panel):
     def draw(self, context):
         layout = self.layout
         s = context.scene.autorig
+
+        # the version is visible so "am I running the build with the fix in it?"
+        # is answerable from inside Blender instead of by guessing
+        layout.label(text=f"Auto-Rig v{_version()}", icon="INFO")
 
         col = layout.column(align=True)
         col.prop(s, "armature_name")
@@ -173,6 +182,8 @@ class AUTORIG_PT_panel(Panel):
         nums = val.get("numbers", {})
         if nums.get("spine_rotation_moves_mesh_m") is not None:
             box.label(text=f"Deform test {nums['spine_rotation_moves_mesh_m']:.3f} m")
+        if nums.get("rest_mesh_drift_mm") is not None:
+            box.label(text=f"Rest drift {nums['rest_mesh_drift_mm']:.2f} mm")
 
         for p in (lm.get("warnings") or [])[:4]:
             box.label(text=p, icon="INFO")

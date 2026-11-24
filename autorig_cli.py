@@ -103,6 +103,26 @@ def parse_args(argv):
     return ap.parse_args(argv)
 
 
+def _blender_is_running():
+    """Best-effort check for a running Blender, so the advice can be specific."""
+    import subprocess
+    try:
+        if platform.system() == "Darwin":
+            out = subprocess.run(["pgrep", "-f", "Blender.app/Contents/MacOS/Blender"],
+                                 capture_output=True, text=True)
+        elif platform.system() == "Windows":
+            out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq blender.exe"],
+                                 capture_output=True, text=True)
+        else:
+            out = subprocess.run(["pgrep", "-f", "blender"], capture_output=True,
+                                 text=True)
+        own = str(os.getpid())
+        hits = [p for p in out.stdout.split() if p != own]
+        return bool(hits)
+    except Exception:
+        return False
+
+
 def install_addon():
     """Build the zip, install it into Blender's add-ons and enable it."""
     import addon_utils
@@ -110,6 +130,10 @@ def install_addon():
     sys.path.insert(0, os.path.join(HERE, "scripts"))
     import build_addon
 
+    running = _blender_is_running()
+
+    # always rebuild from source: a stale dist/ zip is exactly how an old bug
+    # gets reinstalled over a fixed one
     zip_path = build_addon.build()
     print("installing into:", bpy.utils.user_resource("SCRIPTS", path="addons"))
     print("install:", bpy.ops.preferences.addon_install(filepath=zip_path,
@@ -117,13 +141,30 @@ def install_addon():
     addon_utils.enable("autorig", default_set=True,
                        handle_error=lambda e: print("enable error:", e))
     if "autorig" in sys.modules:
-        print("enabled from:", sys.modules["autorig"].__file__)
+        mod = sys.modules["autorig"]
+        print("enabled from:", mod.__file__)
+        print("version:", getattr(mod, "__version__", "?"))
+
     try:
         bpy.ops.wm.save_userpref()
         print("saved preferences so the add-on stays enabled")
     except Exception as exc:      # noqa: BLE001
         print("could not save preferences (enable it by hand):", exc)
-    print("\nDone. In Blender: 3D Viewport > N sidebar > Auto-Rig tab.")
+
+    print("\nInstalled. In Blender: 3D Viewport > N sidebar > Auto-Rig tab.")
+    if running:
+        print("\nIMPORTANT: Blender is running right now, and a running session"
+              "\nkeeps the code it loaded in memory — reinstalling files does NOT"
+              "\nupdate it. Either restart Blender, or in that session run:")
+        print("    import addon_utils, sys")
+        print("    addon_utils.disable('autorig')")
+        print("    [sys.modules.pop(m) for m in list(sys.modules)"
+              " if m == 'autorig' or m.startswith('autorig.')]")
+        print("    addon_utils.enable('autorig', default_set=True)")
+        print("\nThe panel shows the version (currently 0.2.0), so you can"
+              " confirm which build is loaded.")
+    else:
+        print("Start Blender and open the Auto-Rig tab.")
     return 0
 
 
