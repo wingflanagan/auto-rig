@@ -340,20 +340,34 @@ def add_controls(arm, joints, height, facing):
         tip = np.asarray(joints[spec["tip_joint"]])
         ctrl(spec["target"], end, tip)
 
-        # pole target: offset from the middle joint opposite the joint's bend
+        # The pole must sit in the plane the limb ACTUALLY bends in, so it is
+        # derived from the rest pose: the middle joint's own offset from the
+        # root->end chord.  Placing it by "which way the character faces"
+        # instead was wrong — a knee that is slightly out of the frontal plane
+        # (bow-legged, or simply janky AI geometry) then has no pole angle that
+        # reproduces the rest pose, and the IK solver resolves the mismatch by
+        # twisting the limb.  Using the measured offset makes the rest pose an
+        # exact solution by construction.
         mid = np.asarray(joints[spec["mid_joint"]])
         root_j = np.asarray(joints[spec["root_joint"]])
         end_j = np.asarray(joints[spec["end_joint"]])
-        chain = end_j - root_j
-        chain_n = chain / max(np.linalg.norm(chain), 1e-9)
-        fwd = np.asarray(facing, dtype=float)
-        fwd = fwd / max(np.linalg.norm(fwd), 1e-9)
-        # remove the along-chain component so the pole sits beside the joint
-        pole_dir = fwd - chain_n * float(np.dot(fwd, chain_n))
-        n = np.linalg.norm(pole_dir)
-        pole_dir = pole_dir / n if n > 1e-6 else np.array([0.0, 1.0, 0.0])
-        pole_pos = mid + spec["pole_sign"] * pole_dir * (0.22 * height)
-        ctrl(spec["pole"], pole_pos, pole_pos + np.array([0.0, 0.0, 0.08 * height]))
+        chord = end_j - root_j
+        chord_n = chord / max(np.linalg.norm(chord), 1e-9)
+        mid_off = mid - (root_j + chord_n * float(np.dot(mid - root_j, chord_n)))
+        off_len = float(np.linalg.norm(mid_off))
+        if off_len > 0.005 * height:
+            pole_dir = mid_off / off_len
+        else:
+            # straight limb (pre-bend should prevent this): fall back to the
+            # anatomical side, elbows back, knees front
+            fwd = np.asarray(facing, dtype=float)
+            fwd = fwd / max(np.linalg.norm(fwd), 1e-9)
+            pole_dir = fwd - chord_n * float(np.dot(fwd, chord_n))
+            n = np.linalg.norm(pole_dir)
+            pole_dir = (pole_dir / n if n > 1e-6 else np.array([0.0, 1.0, 0.0]))
+            pole_dir = pole_dir * float(spec["pole_sign"])
+        pole_pos = mid + pole_dir * (0.22 * height)
+        ctrl(spec["pole"], pole_pos, pole_pos + pole_dir * (0.08 * height))
 
     bpy.ops.object.mode_set(mode="OBJECT")
     return made
@@ -606,43 +620,125 @@ def add_ik(arm, joints, height, facing, chain_arm=ARM_IK_CHAIN,
     return report
 
 
-def _calibrate_pole(arm, spec, height, facing, is_leg, verbose=False):
-    """Find the pole angle that bends the joint the anatomically right way.
+def rest_deviation(arm, spec):
+    """How far an IK chain's bones sit from their rest pose, in degrees / metres.
 
-    Nudges the IK target so the chain must bend, then tries angles around the
-    circle and keeps the one whose middle joint points the correct way (elbows
-    behind the body, knees in front).  Same idea as the existing
-    ``scripts/rig_ik_doll.py``, which is known to work on this pipeline's rigs.
+    At rest the IK constraint must be a no-op.  If it is not, the solver has
+    chosen a different branch of the chain — typically a 180 degree twist about
+    the limb axis — and the mesh is silently deformed even though nothing has
+    been posed.  Measuring this is how that failure gets caught instead of
+    shipped: it is the difference between a rig that looks fine in a render and
+    one that actually is fine.
     """
-    con = arm.pose.bones[spec["ik_bone"]].constraints["IK"]
+    ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    worst_deg = 0.0
+    worst_m = 0.0
+    for bone_name in (spec["upper"], spec["ik_bone"]):
+        mc = np.array(ev.pose.bones[bone_name].matrix_channel, dtype=np.float64)
+        rot = mc[:3, :3]
+        cos = np.clip((np.trace(rot) - 1.0) * 0.5, -1.0, 1.0)
+        worst_deg = max(worst_deg, math.degrees(math.acos(cos)))
+        worst_m = max(worst_m, float(np.linalg.norm(mc[:3, 3])))
+    return worst_deg, worst_m
+
+
+def _bend_direction(arm, spec, height, facing, fraction=0.10):
+    """Direction the middle joint swings when the chain is gently shortened.
+
+    The displacement is deliberately small: a big one can push the solver past
+    the point where it re-selects a branch, which would report the bend
+    direction of a pose nobody will ever use.
+    """
     pb = arm.pose.bones[spec["target"]]
+    rest_world = arm.matrix_world @ pb.head
+    root = arm.matrix_world @ arm.pose.bones[spec["upper"]].head
+    inward = root - rest_world
+    chain = max(inward.length, 1e-6)
+    _set_world(arm, spec["target"], rest_world + inward.normalized() * (fraction * chain))
+    bpy.context.view_layer.update()
+    off = _mid_offset(arm, spec)
+    _set_world(arm, spec["target"], rest_world)
+    bpy.context.view_layer.update()
+    if off.length < 1e-9:
+        return None
     fwd = np.asarray(facing, dtype=float)
     fwd = fwd / max(np.linalg.norm(fwd), 1e-9)
-    want = Vector(tuple(fwd * float(spec["pole_sign"])))
+    return float(off.normalized() @ Vector(tuple(fwd)))
 
-    rest_world = arm.matrix_world @ pb.head
-    # displace the control so the chain has to bend, then pick the pole angle
-    # whose middle joint swings the anatomically correct way
-    if is_leg:
-        nudge = Vector((0.0, 0.0, -0.16 * height)) + Vector(tuple(fwd)) * (0.22 * height)
-    else:
-        nudge = Vector((0.0, 0.0, -0.30 * height)) + Vector(tuple(fwd)) * (0.16 * height)
 
-    best_angle, best_score = 0.0, -1e9
-    for deg in range(-180, 181, 30):
-        con.pole_angle = math.radians(deg)
-        _set_world(arm, spec["target"], rest_world + nudge)
-        off = _mid_offset(arm, spec)
-        if off.length < 1e-6:
-            continue
-        score = float(off.normalized() @ want)
-        if score > best_score:
-            best_score, best_angle = score, math.radians(deg)
-    _set_world(arm, spec["target"], rest_world)
-    if verbose:
-        print(f"    pole {spec['target']}: {math.degrees(best_angle):+.0f} deg "
-              f"(alignment {best_score:+.2f})")
-    return best_angle
+def _mesh_modifiers(arm):
+    return [m for ob in bpy.data.objects if ob.type == "MESH"
+            for m in ob.modifiers
+            if m.type == "ARMATURE" and m.object is arm]
+
+
+def _calibrate_pole(arm, spec, height, facing, is_leg, verbose=False, step=5):
+    """Choose the pole angle that makes the IK constraint a no-op at rest.
+
+    The pole angle selects which *branch* of the chain the solver picks.  For a
+    given pole position essentially one angle reproduces the rest pose; every
+    other angle twists the limb about its own axis.  A twist is nearly invisible
+    on a roughly cylindrical limb, which is why it can survive visual
+    inspection while shearing the mesh at the ankle and waist — the foot is held
+    upright by its Copy Rotation, so a 180 degree shin twist has to be absorbed
+    by a few centimetres of mesh.
+
+    Two details matter and both were learned the hard way:
+
+    * the sweep has to be fine — at 15 degree steps the correct angle can sit
+      between samples and the best sample still looks 5 degrees wrong;
+    * the score must be rest preservation, not "which way does it bend".  Bend
+      direction is only used to break ties between angles that already preserve
+      rest, and it is measured with a gentle nudge so the chain does not
+      re-branch.
+    """
+    con = arm.pose.bones[spec["ik_bone"]].constraints["IK"]
+    want = float(spec["pole_sign"])
+
+    # the pose matrices are all we need; evaluating the 150k-vertex deform per
+    # sweep step would cost seconds for nothing
+    mods = _mesh_modifiers(arm)
+    for m in mods:
+        m.show_viewport = False
+    try:
+        def dev_at(deg):
+            con.pole_angle = math.radians(deg)
+            arm.update_tag()
+            bpy.context.view_layer.update()
+            return rest_deviation(arm, spec)
+
+        # coarse sweep, then two refinement passes so the residual twist is a
+        # fraction of a degree rather than whatever the grid happened to hit
+        scored = []
+        for deg in range(-180, 180, step):
+            dev_deg, dev_m = dev_at(deg)
+            scored.append({"angle": deg, "dev_deg": dev_deg, "dev_m": dev_m})
+        best = min(scored, key=lambda s: s["dev_deg"])
+        for span, fine in ((step, 1.0), (1.0, 0.2)):
+            base = best["angle"]
+            for i in range(-int(span / fine), int(span / fine) + 1):
+                deg = base + i * fine
+                dev_deg, dev_m = dev_at(deg)
+                if dev_deg < best["dev_deg"] - 1e-9:
+                    best = {"angle": deg, "dev_deg": dev_deg, "dev_m": dev_m}
+
+        con.pole_angle = math.radians(best["angle"])
+        arm.update_tag()
+        bpy.context.view_layer.update()
+        d = _bend_direction(arm, spec, height, facing)
+        alignment = (d * want) if d is not None else -9.0
+        best = dict(best, alignment=round(alignment, 3))
+        if verbose:
+            print(f"    pole {spec['target']}: {best['angle']:+.1f} deg "
+                  f"(rest dev {best['dev_deg']:.3f} deg / "
+                  f"{best['dev_m'] * 1000:.2f} mm, "
+                  f"bend {best['alignment']:+.2f})")
+    finally:
+        for m in mods:
+            m.show_viewport = True
+        bpy.context.view_layer.update()
+
+    return math.radians(best["angle"])
 
 
 def _add_ikfk_switch(arm, spec):
@@ -724,6 +820,59 @@ def validate(arm, objs, facing, height, verbose=True):
     for ob in objs:
         if not any(m.type == "ARMATURE" and m.object is arm for m in ob.modifiers):
             problem(f"{ob.name} is not bound to the armature")
+
+    # 2b. THE REST POSE MUST NOT DEFORM ANYTHING.
+    #     IK and Copy Rotation constraints are active at rest.  If a solver
+    #     picks a twisted branch the mesh is deformed before the animator
+    #     touches a control — invisible on cylindrical limbs, obvious as
+    #     pinching at the ankle, waist and shoulders.  Checking the skinning
+    #     matrix of every deform bone against identity catches it directly.
+    ev_arm = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    rest_bad = []
+    worst_rest = (0.0, 0.0, "")
+    for pb in ev_arm.pose.bones:
+        if not pb.bone.use_deform:
+            continue
+        mc = np.array(pb.matrix_channel, dtype=np.float64)
+        rot = mc[:3, :3]
+        cos = np.clip((np.trace(rot) - 1.0) * 0.5, -1.0, 1.0)
+        ang = math.degrees(math.acos(cos))
+        trans = float(np.linalg.norm(mc[:3, 3]))
+        if ang > worst_rest[0] or trans > worst_rest[1]:
+            worst_rest = (max(ang, worst_rest[0]), max(trans, worst_rest[1]), pb.name)
+        # 2 degrees of residual twist on a limb is the practical limit: below
+        # that the limb is visually straight and the mesh moves under a
+        # millimetre.  Anything larger means the solver is on another branch.
+        if ang > 2.0:
+            rest_bad.append(f"{pb.name} twisted {ang:.1f} deg")
+    report["numbers"]["rest_pose_max_deviation"] = {
+        "bone": worst_rest[2],
+        "rotation_deg": round(worst_rest[0], 3),
+        "translation_mm": round(worst_rest[1] * 1000, 3),
+    }
+    if rest_bad:
+        problem("the rig deforms the mesh at rest: " + "; ".join(rest_bad[:4])
+                + " — an IK or copy-rotation constraint is not at its rest pose")
+
+    # 2c. and the mesh itself must be untouched at rest
+    try:
+        n_v = len(objs[0].data.vertices)
+        sample_i = np.linspace(0, n_v - 1, min(3000, n_v)).astype(int)
+        base = np.empty(n_v * 3, dtype=np.float64)
+        objs[0].data.vertices.foreach_get("co", base)
+        base = base.reshape(-1, 3)[sample_i]
+        dg0 = bpy.context.evaluated_depsgraph_get()
+        ev0 = objs[0].evaluated_get(dg0)
+        cur = np.empty(len(ev0.data.vertices) * 3, dtype=np.float64)
+        ev0.data.vertices.foreach_get("co", cur)
+        cur = cur.reshape(-1, 3)[sample_i]
+        drift = float(np.abs(cur - base).max())
+        report["numbers"]["rest_mesh_drift_mm"] = round(drift * 1000, 3)
+        if drift > 0.002:
+            problem(f"the mesh is displaced {drift * 1000:.1f} mm at rest "
+                    "(the bind pose does not match the source mesh)")
+    except Exception as exc:
+        report["numbers"]["rest_mesh_drift"] = f"skipped: {exc}"
 
     # 3. posing actually deforms, measured over a spread sample
     try:

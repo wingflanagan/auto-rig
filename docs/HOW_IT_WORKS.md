@@ -122,7 +122,7 @@ let a fifth influence through, and engines accept at most four.
 Result on the reference asset: 0 unweighted vertices, 0 over four influences,
 every bone populated, 2.2 influences per vertex on average.
 
-## 5. The IK singularity nobody mentions
+## 5. The IK singularity nobody mentions (and the bug it caused)
 
 A perfectly straight two-bone chain has no preferred bend direction. Blender's
 solver will often leave it straight and simply fail to reach the target — the
@@ -135,17 +135,60 @@ Every production rig pre-bends the limbs slightly. This one bends a straight
 elbow or knee by 3° along the anatomically correct direction (elbows backward,
 knees forward) before binding — a couple of millimetres of joint movement.
 
-Poles are then calibrated empirically: the IK target is displaced, the chain is
-forced to bend, and pole angles around the circle are scored by whether the
-middle joint points the right way. Verified outcome: elbows backward
-(`dot · facing` = −0.23 and −0.38), knees forward.
+Poles are then calibrated, but *not* by "which way does it bend" alone. That was
+the first attempt and it shipped a broken rig: the mesh deformed by up to
+**257 mm at rest**, reported as "distorted in the waist and ankles".
+
+### What went wrong
+
+An IK constraint is active at rest. For a given pole position there is, in
+practice, exactly **one** pole angle that reproduces the rest pose — every other
+angle twists the limb about its own long axis. A twist is almost invisible on a
+roughly cylindrical limb, so the rig still *looked* like a rig. But the foot is
+held upright by its Copy Rotation constraint, so a 180° shin twist had to be
+absorbed by a few centimetres of mesh across the ankle, and the same twist
+propagated up into the hips and waist. Selecting the pole angle purely for bend
+direction walks straight into that trap.
+
+Two further details, both found by measurement:
+
+- **the sweep has to be fine.** At 15° steps the correct angle sits between
+  samples and the best sample is still 5° wrong. The build now sweeps at 5° and
+  refines twice (1°, then 0.2°).
+- **the pole has to sit in the plane the limb actually bends in.** Placing it by
+  "which way the character faces" fails on any knee that bows off the frontal
+  plane — a bowed knee has no rest-preserving angle at all. The pole is now
+  derived from the middle joint's own offset from the root→end chord, which
+  makes the rest pose an exact solution by construction.
+
+### The current rule
+
+The pole angle is chosen to satisfy, in order:
+
+1. the IK constraint must be a no-op at rest — measured as the deviation of each
+   chain bone's skinning matrix from identity, refined to a fraction of a degree;
+2. bend direction breaks ties only among angles that already preserve rest.
+
+Result on the reference asset: residual twist 0.00–0.10°, mesh drift at rest
+**0.19 mm** (waist 0.09 mm, ankles 0.11 mm), and elbows/knees still bend the
+right way.
+
+### The guard
+
+`validate()` now checks `rest_mesh_drift_mm` and any bone twisted more than 2°
+at rest, and fails the build if either is exceeded. `test_rest_pose_does_not_
+deform_the_mesh` reproduces the original defect if the calibration is ever
+reverted — verified by re-introducing the old code, which the test catches
+(18.4° twist, 22.6 mm drift on a synthetic character; 257 mm on the real one).
 
 ## 6. What "verified" means here
 
-- 25 Blender tests and 13 pure-geometry tests, all passing.
+- 28 Blender tests and 13 pure-geometry tests, all passing, including a
+  regression test that fails if the rig ever deforms the mesh at rest again.
 - The reference AI asset rigged end to end: 164,025 vertices, 22 deform bones,
   9 controls, IK error ≤ 0.03 mm, IK/FK switch releases the chain (8.7 cm hand,
-  15.1 cm foot), spine rotation moves the mesh 0.43 m.
+  15.1 cm foot), spine rotation moves the mesh 0.43 m, rest-pose mesh drift
+  0.19 mm.
 - Posed checks rendered and inspected by eye: arms down (shoulder and sleeve hold
   volume), deep squat (knees bend forward, jeans follow), hands to the chest
   (elbows behind the body), side views (toes point the same way as the face,

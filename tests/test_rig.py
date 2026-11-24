@@ -86,7 +86,8 @@ def join(objs, name="Body"):
     return body
 
 
-def make_humanoid_object(height=H, name="Body", drop_arm=False):
+def make_humanoid_object(height=H, name="Body", drop_arm=False,
+                         knee_bow=0.0, knee_bend=0.0):
     """A primitive-built T-pose humanoid in Blender coords, plus true joints.
 
     Every dimension is expressed in proportions of height and multiplied by
@@ -134,15 +135,17 @@ def make_humanoid_object(height=H, name="Body", drop_arm=False):
 
     for side, sg in (("L", 1.0), ("R", -1.0)):
         hx = sg * P["hip_x"]
+        kx = hx + sg * knee_bow          # lateral bow, like a real knee
+        kz = knee_bend                   # forward bend of the knee
         gt[f"hip.{side}"] = (hx, P["hip_y"], 0)
-        gt[f"knee.{side}"] = (hx, P["knee_y"], 0)
+        gt[f"knee.{side}"] = (kx, P["knee_y"], kz)
         gt[f"ankle.{side}"] = (hx, P["ankle_y"], 0)
         gt[f"ball.{side}"] = (hx, 0.012, 0.070)
         gt[f"toe_end.{side}"] = (hx, 0.010, P["foot_front"])
-        parts.append(add_cylinder((hx, P["hip_y"], 0), (hx, P["knee_y"], 0),
+        parts.append(add_cylinder((hx, P["hip_y"], 0), (kx, P["knee_y"], kz),
                                   P["thigh_r"], P["thigh_r"] * 0.82,
                                   f"thigh_{side}", s=s))
-        parts.append(add_cylinder((hx, P["knee_y"], 0), (hx, P["ankle_y"], 0),
+        parts.append(add_cylinder((kx, P["knee_y"], kz), (hx, P["ankle_y"], 0),
                                   P["shin_r"] * 1.05, P["shin_r"], f"shin_{side}", s=s))
         r = P["foot_r"] * 0.8
         parts.append(add_box((hx - r, 0.0, -P["foot_back"]),
@@ -425,3 +428,89 @@ def test_junk_vertices_with_topology_are_ignored():
             worst = max(worst, d)
     assert worst < 0.005, f"joints moved {worst * 1000:.1f} mm because of junk"
     return f"60 crumbs dropped, joints moved {worst * 1000:.2f} mm"
+
+
+# ---------------------------------------------------------------------------
+# regression: the rig must not deform the mesh at rest
+# ---------------------------------------------------------------------------
+
+def _rest_drift(body, sample=4000):
+    """Largest displacement between the source mesh and the bound mesh at rest."""
+    n = len(body.data.vertices)
+    idx = np.linspace(0, n - 1, min(sample, n)).astype(int)
+    base = np.empty(n * 3, dtype=np.float64)
+    body.data.vertices.foreach_get("co", base)
+    base = base.reshape(-1, 3)[idx]
+    ev = body.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    cur = np.empty(len(ev.data.vertices) * 3, dtype=np.float64)
+    ev.data.vertices.foreach_get("co", cur)
+    return float(np.abs(cur.reshape(-1, 3)[idx] - base).max())
+
+
+def test_rest_pose_does_not_deform_the_mesh():
+    """REGRESSION: IK constraints used to twist the limbs ~180 degrees at rest.
+
+    The mesh was shipped deformed by up to 257 mm before the animator touched
+    anything: the IK solver picked the mirrored branch of the chain, so the
+    thighs and shins were twisted about their own axes while the feet stayed
+    upright, and the difference was absorbed as shearing across the ankle,
+    knee and waist.  Visually the limbs still read as limbs, which is why it
+    was reported as "distorted in the waist and ankles" rather than as a
+    broken rig.
+
+    The fix is that the pole angle is chosen to make IK a no-op at rest.  This
+    test is the guard: it fails loudly if any future change reintroduces a
+    twisted rest pose.
+    """
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    drift = _rest_drift(body)
+    assert drift < 0.002, f"mesh is {drift * 1000:.1f} mm off at rest"
+
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    worst = (0.0, "")
+    for pb in ev.pose.bones:
+        if not pb.bone.use_deform:
+            continue
+        rot = np.array(pb.matrix_channel)[:3, :3]
+        ang = np.degrees(np.arccos(np.clip((np.trace(rot) - 1) / 2, -1, 1)))
+        if ang > worst[0]:
+            worst = (ang, pb.name)
+    assert worst[0] < 2.0, f"{worst[1]} twisted {worst[0]:.1f} deg at rest"
+    return f"rest drift {drift * 1000:.3f} mm, worst bone twist {worst[0]:.2f} deg"
+
+
+def test_rest_pose_holds_with_bowed_knees():
+    """A knee that bows off the frontal plane must still bind without a twist.
+
+    This is the case that broke the first fix: when the pole was placed by
+    "which way the character faces" instead of by the limb's actual bend, no
+    pole angle could reproduce the rest pose and the solver twisted the leg.
+    """
+    body, _ = make_humanoid_object(knee_bow=0.022, knee_bend=0.010)
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    drift = _rest_drift(body)
+    assert drift < 0.002, f"mesh is {drift * 1000:.1f} mm off at rest"
+    return f"bowed knees, rest drift {drift * 1000:.3f} mm"
+
+
+def test_rest_pose_holds_on_unevenly_sampled_mesh():
+    """Density must not affect rest preservation either."""
+    body, _ = make_humanoid_object()
+    me = body.data
+    rng = np.random.default_rng(11)
+    n = len(me.vertices)
+    keep = rng.random(n) < 0.55
+    co = np.empty(n * 3); me.vertices.foreach_get("co", co); co = co.reshape(-1, 3)
+    me.vertices.add(int((~keep).sum()))
+    for i, idx in enumerate(np.where(~keep)[0]):
+        me.vertices[n + i].co = Vector(co[idx])
+    me.update()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    drift = _rest_drift(body)
+    assert drift < 0.002, f"mesh is {drift * 1000:.1f} mm off at rest"
+    return f"duplicated verts, rest drift {drift * 1000:.3f} mm"

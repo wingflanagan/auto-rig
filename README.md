@@ -10,7 +10,8 @@ carrying stray vertices. Those cases are handled and reported, not crashed on.
 
 Verified end to end on a real 164,025-vertex AI reconstruction (Blender 5.3,
 macOS): 0 unweighted vertices, 0 vertices over the four-influence budget, IK
-reaching its target within 0.03 mm, elbows bending backward and knees forward.
+reaching its target within 0.03 mm, elbows bending backward and knees forward,
+and the mesh undeformed at rest to within 0.19 mm.
 
 ---
 
@@ -148,6 +149,10 @@ panel and in `report["landmarks"]["warnings"]`.
 Every rig is validated before the tool says it is done, and the numbers are
 reported:
 
+- **the rig does not deform the mesh at rest** — the skinning matrix of every
+  bone is compared against identity, and the bound mesh is compared against the
+  source mesh (currently 0.19 mm on the reference asset). This is the check that
+  catches a twisted IK rest pose, which is otherwise nearly invisible
 - every vertex has at least one deform weight — no vertex collapses to the origin
 - no vertex exceeds four influences (the glTF/game-engine budget)
 - every deform bone actually has vertices
@@ -166,7 +171,7 @@ rather than refusing.
 # pure geometry, no Blender needed (13 tests)
 python3 tests/run_tests.py
 
-# everything, including the Blender-side rig suite (25 tests)
+# everything, including the Blender-side rig suite (28 tests)
 /Applications/Blender.app/Contents/MacOS/Blender --background \
     --factory-startup --python tests/run_tests.py
 ```
