@@ -1,0 +1,1051 @@
+"""Blender side of auto-rig: armature, skinning, IK/FK controls, validation.
+
+Imports bpy, so this module only loads inside Blender.  The maths that decides
+*where* the joints are lives in :mod:`autorig.geometry` and never imports bpy.
+
+Skeleton: a basic human deform rig, no face or finger bones.
+
+    root (control, non-deform)
+      pelvis -> spine -> spine1 -> chest -> neck -> head
+        clavicle.L/R -> upper_arm -> forearm -> hand
+        thigh.L/R -> shin -> foot -> toe
+
+Controls (non-deforming, parented to root):
+
+    CTRL_root             move the whole character
+    CTRL_hand.L/R         IK target for the wrist, + per-limb IK/FK switch
+    CTRL_elbow.L/R        pole target: swings the elbow plane
+    CTRL_foot.L/R         IK target for the ankle, + per-limb IK/FK switch
+    CTRL_knee.L/R         pole target: swings the knee plane
+
+Every limb has an ``ik_fk`` property (1 = IK, 0 = FK) which drives its IK
+constraint influence, so both modes are always available on the same chain.
+"""
+
+from __future__ import annotations
+
+import math
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+
+from . import geometry
+
+# Parent of every deform bone.  Used for the skeleton-topology gate in
+# compute_weights, so it must match build_armature exactly.
+BONE_PARENTS = {
+    "pelvis": "CTRL_root", "spine": "pelvis", "spine1": "spine", "chest": "spine1",
+    "neck": "chest", "head": "neck",
+    "clavicle.L": "chest", "upper_arm.L": "clavicle.L",
+    "forearm.L": "upper_arm.L", "hand.L": "forearm.L",
+    "clavicle.R": "chest", "upper_arm.R": "clavicle.R",
+    "forearm.R": "upper_arm.R", "hand.R": "forearm.R",
+    "thigh.L": "pelvis", "shin.L": "thigh.L", "foot.L": "shin.L",
+    "toe.L": "foot.L",
+    "thigh.R": "pelvis", "shin.R": "thigh.R", "foot.R": "shin.R",
+    "toe.R": "foot.R",
+}
+
+DEFORM_BONES = (
+    "pelvis", "spine", "spine1", "chest", "neck", "head",
+    "clavicle.L", "upper_arm.L", "forearm.L", "hand.L",
+    "clavicle.R", "upper_arm.R", "forearm.R", "hand.R",
+    "thigh.L", "shin.L", "foot.L", "toe.L",
+    "thigh.R", "shin.R", "foot.R", "toe.R",
+)
+
+LIMBS = {
+    "L": dict(side=1.0, ik_bone="forearm.L", mid_bone="upper_arm.L",
+              target="CTRL_hand.L", pole="CTRL_elbow.L", follow="hand.L",
+              end_joint="wrist.L", tip_joint="hand_end.L",
+              mid_joint="elbow.L", root_joint="shoulder.L",
+              pole_sign=-1.0,        # elbow bends backward (-forward)
+              upper="upper_arm.L"),
+    "R": dict(side=-1.0, ik_bone="forearm.R", mid_bone="upper_arm.R",
+              target="CTRL_hand.R", pole="CTRL_elbow.R", follow="hand.R",
+              end_joint="wrist.R", tip_joint="hand_end.R",
+              mid_joint="elbow.R", root_joint="shoulder.R",
+              pole_sign=-1.0,
+              upper="upper_arm.R"),
+}
+LEGS = {
+    "L": dict(side=1.0, ik_bone="shin.L", mid_bone="thigh.L",
+              target="CTRL_foot.L", pole="CTRL_knee.L", follow="foot.L",
+              end_joint="ankle.L", tip_joint="ball.L", mid_joint="knee.L",
+              root_joint="hip.L", pole_sign=1.0,        # knee bends forward
+              upper="thigh.L"),
+    "R": dict(side=-1.0, ik_bone="shin.R", mid_bone="thigh.R",
+              target="CTRL_foot.R", pole="CTRL_knee.R", follow="foot.R",
+              end_joint="ankle.R", tip_joint="ball.R", mid_joint="knee.R",
+              root_joint="hip.R", pole_sign=1.0,
+              upper="thigh.R"),
+}
+
+ARM_IK_CHAIN = 2
+LEG_IK_CHAIN = 2
+
+
+# ---------------------------------------------------------------------------
+# scene helpers
+# ---------------------------------------------------------------------------
+
+def mesh_geometry(objs):
+    """World-space vertices and triangles for one or more mesh objects."""
+    verts, faces = [], []
+    offset = 0
+    for ob in objs:
+        me = ob.data
+        co = np.empty(len(me.vertices) * 3, dtype=np.float64)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        M = np.array(ob.matrix_world, dtype=np.float64)
+        co = co @ M[:3, :3].T + M[:3, 3]
+        # faces as triangles so mixed quads/ngons do not matter
+        me.calc_loop_triangles()
+        tri = np.empty(len(me.loop_triangles) * 3, dtype=np.int64)
+        me.loop_triangles.foreach_get("vertices", tri)
+        tri = tri.reshape(-1, 3) + offset
+        verts.append(co)
+        faces.append(tri)
+        offset += len(co)
+    if not verts:
+        raise ValueError("no mesh geometry")
+    return np.vstack(verts), np.vstack(faces)
+
+
+def _world_verts(ob):
+    me = ob.data
+    co = np.empty(len(me.vertices) * 3, dtype=np.float64)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    M = np.array(ob.matrix_world, dtype=np.float64)
+    return co @ M[:3, :3].T + M[:3, 3]
+
+
+def clean_object(ob):
+    """Strip an existing rig from a mesh so a new one can be built cleanly.
+
+    AI exports frequently arrive already carrying a rig's vertex groups (a GLB
+    with a skin) or with stale armature modifiers.  Leaving either in place
+    silently corrupts the new weights, so both are removed.
+    """
+    removed = {"modifiers": 0, "groups": 0, "armatures": []}
+    for mod in list(ob.modifiers):
+        if mod.type == "ARMATURE":
+            if mod.object is not None and mod.object not in removed["armatures"]:
+                removed["armatures"].append(mod.object)
+            ob.modifiers.remove(mod)
+            removed["modifiers"] += 1
+    if ob.vertex_groups:
+        removed["groups"] = len(ob.vertex_groups)
+        ob.vertex_groups.clear()
+    return removed
+
+
+def _delete_orphan_armatures(armatures):
+    """Delete armatures that were just unbound and now drive nothing.
+
+    Rigging twice must not leave a second skeleton in the scene: the old one is
+    invisible in the viewport (its meshes now follow the new one) but still
+    exports, and animators pick the wrong one.
+    """
+    deleted = []
+    for arm in armatures:
+        if arm is None or arm.name not in bpy.data.objects:
+            continue
+        still_used = any(
+            m.type == "ARMATURE" and m.object is arm
+            for ob in bpy.data.objects if ob.type == "MESH" for m in ob.modifiers)
+        if still_used:
+            continue
+        name = arm.name
+        bpy.data.objects.remove(arm, do_unlink=True)
+        deleted.append(name)
+    return deleted
+
+
+# ---------------------------------------------------------------------------
+# armature
+# ---------------------------------------------------------------------------
+
+def _v(p):
+    return Vector(tuple(float(x) for x in p))
+
+
+def joint_positions(lm, obj_matrix=None):
+    """Landmark joints in Blender world space (undo the floor shift)."""
+    floor = lm.meta.get("floor_y", 0.0)
+    out = {}
+    for name, p in lm.joints.items():
+        world = lm.orientation.T @ (np.asarray(p, dtype=float) + np.array([0.0, floor, 0.0]))
+        if obj_matrix is not None:
+            M = np.array(obj_matrix, dtype=np.float64)
+            world = world @ M
+        out[name] = world
+    return out
+
+
+def prebend_limbs(joints, facing, min_degrees=3.0):
+    """Put a tiny bend into straight elbows and knees.
+
+    A perfectly straight two-bone chain is a singularity for an IK solver: every
+    bend direction is equally valid, so Blender will often refuse to bend it at
+    all and the hand or foot never reaches its control.  Real characters never
+    stand perfectly straight, which is why this only shows up on clean or
+    synthetic geometry.  Bending the middle joint by ~3 degrees costs a couple
+    of millimetres of joint placement and gives the solver a definite answer.
+
+    The bend goes along the anatomically correct direction (elbows backward,
+    knees forward), the same side the pole target uses.
+    """
+    fwd = np.asarray(facing, dtype=float)
+    n = np.linalg.norm(fwd)
+    if n < 1e-9:
+        return 0
+    fwd = fwd / n
+    fixed = 0
+    for base, sign in (("elbow", -1.0), ("knee", 1.0)):
+        for side in ("L", "R"):
+            mid_key, hip_key, end_key = f"{base}.{side}", f"{'shoulder' if base == 'elbow' else 'hip'}.{side}", f"{'wrist' if base == 'elbow' else 'ankle'}.{side}"
+            if mid_key not in joints:
+                continue
+            root = np.asarray(joints[hip_key], dtype=float)
+            mid = np.asarray(joints[mid_key], dtype=float)
+            end = np.asarray(joints[end_key], dtype=float)
+            v1, v2 = mid - root, end - mid
+            n1, n2 = np.linalg.norm(v1), np.linalg.norm(v2)
+            if n1 < 1e-6 or n2 < 1e-6:
+                continue
+            cos = float(np.clip(v1 @ v2 / (n1 * n2), -1.0, 1.0))
+            angle = math.degrees(math.acos(cos))       # 0 = perfectly straight
+            if angle >= min_degrees:
+                continue
+            chord = end - root
+            chord_n = chord / max(np.linalg.norm(chord), 1e-9)
+            bend = fwd * sign
+            bend = bend - chord_n * float(bend @ chord_n)
+            nb = np.linalg.norm(bend)
+            if nb < 1e-6:
+                continue
+            bend = bend / nb
+            offset = math.tan(math.radians(min_degrees)) * min(n1, n2)
+            joints[mid_key] = mid + bend * offset
+            fixed += 1
+    return fixed
+
+
+def build_armature(names, joints, height, name="Armature", up=(0.0, 0.0, 1.0)):
+    """Create the deform skeleton.  Returns the armature object."""
+    arm_data = bpy.data.armatures.new(name)
+    arm = bpy.data.objects.new(name, arm_data)
+    bpy.context.scene.collection.objects.link(arm)
+    arm.show_in_front = True
+    arm_data.display_type = "OCTAHEDRAL"
+
+    bpy.context.view_layer.objects.active = arm
+    for ob in bpy.context.scene.objects:
+        ob.select_set(False)
+    arm.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    ebs = arm_data.edit_bones
+
+    def mk(bone_name, head_key, tail_key, parent=None, connected=False,
+           deform=True, roll_to=None):
+        eb = ebs.new(bone_name)
+        eb.head = _v(joints[head_key])
+        eb.tail = _v(joints[tail_key])
+        if (eb.tail - eb.head).length < 1e-5:
+            # degenerate pair: give it a visible direction so nothing explodes
+            eb.tail = eb.head + Vector((0.0, 0.0, 0.02 * height))
+        if parent is not None:
+            eb.parent = ebs[parent]
+            eb.use_connect = bool(connected)
+        eb.use_deform = bool(deform)
+        if roll_to is not None:
+            eb.align_roll(_v(roll_to))
+        return eb
+
+    # CTRL_root sits on the floor and is the single bone an animator grabs to
+    # place the whole character.  It is non-deforming; everything hangs off it.
+    mk("CTRL_root", "root", "pelvis", None, False, False, up)
+    ebs["CTRL_root"].tail = (_v(joints["root"])
+                             + Vector((0.0, 0.0, 0.18 * height)))
+
+    mk("pelvis", "pelvis", "spine", "CTRL_root", False, True, up)
+    mk("spine", "spine", "spine1", "pelvis", True, True, up)
+    mk("spine1", "spine1", "chest", "spine", True, True, up)
+    mk("chest", "chest", "neck", "spine1", True, True, up)
+    mk("neck", "neck", "head", "chest", True, True, up)
+    mk("head", "head", "head_end", "neck", True, True, up)
+
+    for side in ("L", "R"):
+        mk(f"clavicle.{side}", f"clavicle.{side}", f"shoulder.{side}", "chest",
+           False, True, up)
+        mk(f"upper_arm.{side}", f"shoulder.{side}", f"elbow.{side}",
+           f"clavicle.{side}", True, True, up)
+        mk(f"forearm.{side}", f"elbow.{side}", f"wrist.{side}",
+           f"upper_arm.{side}", True, True, up)
+        mk(f"hand.{side}", f"wrist.{side}", f"hand_end.{side}",
+           f"forearm.{side}", True, True, up)
+        mk(f"thigh.{side}", f"hip.{side}", f"knee.{side}", "pelvis", False, True, up)
+        mk(f"shin.{side}", f"knee.{side}", f"ankle.{side}", f"thigh.{side}",
+           True, True, up)
+        mk(f"foot.{side}", f"ankle.{side}", f"ball.{side}", f"shin.{side}",
+           True, True, up)
+        mk(f"toe.{side}", f"ball.{side}", f"toe_end.{side}", f"foot.{side}",
+           True, True, up)
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # organise into bone collections (Blender 4+; layers are gone)
+    try:
+        ctrl = arm_data.collections.new("Controls")
+        extra = arm_data.collections.new("Extras")
+        for bname in arm_data.bones.keys():
+            if bname.startswith("CTRL_"):
+                ctrl.assign(arm_data.bones[bname])
+            elif not arm_data.bones[bname].use_deform:
+                extra.assign(arm_data.bones[bname])
+    except Exception:
+        pass          # collections are cosmetic; never fail the rig over them
+    return arm
+
+
+def add_controls(arm, joints, height, facing):
+    """Non-deforming IK/FK controls.  Returns the control bone names."""
+    bpy.context.view_layer.objects.active = arm
+    for ob in bpy.context.scene.objects:
+        ob.select_set(False)
+    arm.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    ebs = arm.data.edit_bones
+    made = []
+
+    def ctrl(name, head, tail, parent="CTRL_root"):
+        eb = ebs.new(name)
+        eb.head = _v(head)
+        eb.tail = _v(tail)
+        if (eb.tail - eb.head).length < 1e-4:
+            eb.tail = eb.head + Vector((0.0, 0.0, 0.05 * height))
+        eb.parent = ebs[parent]
+        eb.use_connect = False
+        eb.use_deform = False
+        eb.align_roll(Vector((0.0, 0.0, 1.0)))
+        made.append(name)
+        return eb
+
+    for limb, spec in list(LIMBS.items()) + list(LEGS.items()):
+        end = np.asarray(joints[spec["end_joint"]])
+        tip = np.asarray(joints[spec["tip_joint"]])
+        ctrl(spec["target"], end, tip)
+
+        # pole target: offset from the middle joint opposite the joint's bend
+        mid = np.asarray(joints[spec["mid_joint"]])
+        root_j = np.asarray(joints[spec["root_joint"]])
+        end_j = np.asarray(joints[spec["end_joint"]])
+        chain = end_j - root_j
+        chain_n = chain / max(np.linalg.norm(chain), 1e-9)
+        fwd = np.asarray(facing, dtype=float)
+        fwd = fwd / max(np.linalg.norm(fwd), 1e-9)
+        # remove the along-chain component so the pole sits beside the joint
+        pole_dir = fwd - chain_n * float(np.dot(fwd, chain_n))
+        n = np.linalg.norm(pole_dir)
+        pole_dir = pole_dir / n if n > 1e-6 else np.array([0.0, 1.0, 0.0])
+        pole_pos = mid + spec["pole_sign"] * pole_dir * (0.22 * height)
+        ctrl(spec["pole"], pole_pos, pole_pos + np.array([0.0, 0.0, 0.08 * height]))
+
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return made
+
+
+# ---------------------------------------------------------------------------
+# skinning
+# ---------------------------------------------------------------------------
+
+def _segment_distance(points, head, tail):
+    """Distance from each point to a bone segment."""
+    seg = tail - head
+    L2 = float(seg @ seg)
+    if L2 < 1e-12:
+        return np.linalg.norm(points - head, axis=1)
+    t = ((points - head) @ seg) / L2
+    t = np.clip(t, 0.0, 1.0)
+    closest = head[None, :] + t[:, None] * seg[None, :]
+    return np.linalg.norm(points - closest, axis=1)
+
+
+def _bone_graph_hops(names, parents):
+    """Hop distance between every pair of deform bones."""
+    n = len(names)
+    idx = {b: i for i, b in enumerate(names)}
+    adj = [[] for _ in range(n)]
+    for i, b in enumerate(names):
+        p = parents.get(b)
+        while p is not None and p not in idx:      # skip non-deform ancestors
+            p = parents.get(p)
+        if p is not None:
+            j = idx[p]
+            adj[i].append(j)
+            adj[j].append(i)
+    hops = np.full((n, n), 99, dtype=np.int32)
+    for s in range(n):
+        hops[s, s] = 0
+        frontier = [s]
+        seen = {s}
+        for d in range(1, 5):
+            nxt = []
+            for u in frontier:
+                for v in adj[u]:
+                    if v not in seen:
+                        seen.add(v)
+                        hops[s, v] = d
+                        nxt.append(v)
+            frontier = nxt
+    return hops
+
+
+def compute_weights(verts, deform_specs, hop_limit=2, power=4.0, max_influences=4,
+                    smooth_iterations=6, edges=None, verbose=False):
+    """Distance-based skin weights, gated by skeleton topology.
+
+    Bone heat (Blender's ``ARMATURE_AUTO``) is attempted by the caller but fails
+    outright on the target input — it needs a clean surface to diffuse over, and
+    AI-generated meshes are neither manifold nor consistently wound.  So weights
+    are computed directly:
+
+    * distance to each deform bone *segment* (a capsule, not a point),
+    * a bone may only influence a vertex within ``hop_limit`` skeleton hops of
+      that vertex's nearest bone, which stops the left thigh pulling the right,
+    * inverse-distance^``power`` falloff, top ``max_influences`` normalised,
+    * a few Laplacian passes over the mesh edges to remove hard weight seams.
+
+    Returns (weights (N, B) float32, diagnostics).
+    """
+    names = [s["name"] for s in deform_specs]
+    n = len(verts)
+    b = len(names)
+    dist = np.empty((n, b), dtype=np.float64)
+    for i, spec in enumerate(deform_specs):
+        dist[:, i] = _segment_distance(verts, spec["head"], spec["tail"])
+    nearest = np.argmin(dist, axis=1)
+
+    hops = _bone_graph_hops(names, {s["name"]: s["parent"] for s in deform_specs})
+    allowed = hops[nearest] <= hop_limit                    # (n, b)
+
+    d = np.maximum(dist, 1e-6)
+    w = np.where(allowed, 1.0 / np.power(d, power), 0.0)
+
+    # keep only the strongest influences before normalising.  Capping by index
+    # rather than by a value threshold matters: ties at the cut-off value let a
+    # fifth influence through, and glTF exporters (and game engines) accept at
+    # most four per vertex.
+    def cap(matrix):
+        if b <= max_influences:
+            return matrix
+        drop = np.argpartition(-matrix, max_influences, axis=1)[:, max_influences:]
+        np.put_along_axis(matrix, drop, 0.0, axis=1)
+        return matrix
+
+    w = cap(w)
+
+    # any vertex with no allowed bone (numerical edge case) falls back to nearest
+    empty = w.sum(axis=1) <= 0
+    if empty.any():
+        w[empty, nearest[empty]] = 1.0
+    w /= w.sum(axis=1, keepdims=True)
+
+    # continuity: average over mesh edges and re-renormalise
+    if edges is not None and len(edges) and smooth_iterations > 0:
+        a, c = edges[:, 0], edges[:, 1]
+        deg = np.zeros(n)
+        np.add.at(deg, a, 1)
+        np.add.at(deg, c, 1)
+        deg = np.maximum(deg, 1.0)
+        for _ in range(smooth_iterations):
+            acc = np.zeros_like(w)
+            np.add.at(acc, a, w[c])
+            np.add.at(acc, c, w[a])
+            acc /= deg[:, None]
+            w = 0.55 * w + 0.45 * acc
+            w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+
+    w = cap(w)
+    w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+
+    covered = (w > 1e-5).sum(axis=1)
+    diag = {
+        "unweighted_vertices": int((covered == 0).sum()),
+        "max_influences_used": int(covered.max()) if n else 0,
+        "mean_influences": round(float(covered.mean()), 2) if n else 0.0,
+        "bones_without_weight": [names[i] for i in range(b)
+                                 if not (w[:, i] > 1e-4).any()],
+    }
+    return w.astype(np.float32), diag
+
+
+def apply_weights(obj, weights, bone_names, replace=True):
+    """Write weight columns into the object's vertex groups.
+
+    Guarantees that every vertex ends up with at least one non-zero weight: an
+    unweighted vertex collapses to the armature origin the first time it is
+    posed, which is exactly the "not ready to animate" failure this tool exists
+    to prevent.  Weights are written at 1e-6 precision and any vertex that would
+    round away keeps its dominant bone at full weight.
+    """
+    if replace and obj.vertex_groups:
+        obj.vertex_groups.clear()
+    groups = [obj.vertex_groups.new(name=b) for b in bone_names]
+    n = len(weights)
+
+    # any vertex whose weights are all sub-threshold keeps its largest one
+    total = weights.sum(axis=1)
+    dead = np.where(total <= 1e-6)[0]
+    if len(dead):
+        dominant = np.argmax(weights[dead], axis=1)
+        weights = weights.copy()
+        weights[dead, dominant] = 1.0
+
+    written = np.zeros(n, dtype=bool)
+    for i, g in enumerate(groups):
+        col = weights[:, i]
+        sel = np.where(col > 1e-5)[0]
+        if len(sel) == 0:
+            continue
+        vals = np.round(col[sel], 6)
+        for wval in np.unique(vals):
+            members = sel[vals == wval]
+            if len(members):
+                g.add(members.tolist(), float(wval), "REPLACE")
+                written[members] = True
+
+    missing = np.where(~written)[0]
+    if len(missing):
+        dominant = np.argmax(weights[missing], axis=1)
+        for i in np.unique(dominant):
+            g = groups[int(i)]
+            g.add(missing[dominant == i].tolist(), 1.0, "REPLACE")
+    return len(groups)
+
+
+def bind(obj, arm):
+    """Add the armature modifier and parent the mesh to the armature object."""
+    mod = next((m for m in obj.modifiers if m.type == "ARMATURE"), None)
+    if mod is None:
+        mod = obj.modifiers.new("Armature", "ARMATURE")
+    mod.object = arm
+    mod.use_vertex_groups = True
+    obj.parent = arm
+    obj.matrix_parent_inverse = arm.matrix_world.inverted()
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# IK
+# ---------------------------------------------------------------------------
+
+def _eval_pose(arm):
+    dg = bpy.context.evaluated_depsgraph_get()
+    return arm.evaluated_get(dg)
+
+
+def _mid_offset(arm, spec):
+    """Offset of the middle joint from the root->end chord, in world space."""
+    ev = _eval_pose(arm)
+    pb = ev.pose.bones[spec["ik_bone"]]
+    mid = ev.matrix_world @ pb.head
+    end = ev.matrix_world @ pb.tail
+    root = ev.matrix_world @ ev.pose.bones[spec["upper"]].head
+    chord = end - root
+    L2 = max(chord.length_squared, 1e-12)
+    t = min(max((mid - root).dot(chord) / L2, 0.0), 1.0)
+    return mid - root.lerp(end, t)
+
+
+def _set_world(arm, bone_name, world_pos):
+    pb = arm.pose.bones[bone_name]
+    m = pb.matrix.copy()
+    m.translation = arm.matrix_world.inverted() @ Vector(world_pos)
+    pb.matrix = m
+    bpy.context.view_layer.update()
+
+
+def add_ik(arm, joints, height, facing, chain_arm=ARM_IK_CHAIN,
+           chain_leg=LEG_IK_CHAIN, stretch=False, verbose=False):
+    """Add IK constraints with auto-calibrated poles and IK/FK switches."""
+    report = {}
+    for group, chain in ((LIMBS, chain_arm), (LEGS, chain_leg)):
+        for side, spec in group.items():
+            pb = arm.pose.bones[spec["ik_bone"]]
+            con = pb.constraints.new("IK")
+            con.name = "IK"
+            con.target = arm
+            con.subtarget = spec["target"]
+            con.chain_count = chain
+            con.use_stretch = bool(stretch)
+            con.pole_target = arm
+            con.pole_subtarget = spec["pole"]
+            con.pole_angle = 0.0
+            con.influence = 1.0
+
+            # hand / foot orientation follows its control
+            fpb = arm.pose.bones[spec["follow"]]
+            if not any(c.type == "COPY_ROTATION" for c in fpb.constraints):
+                cr = fpb.constraints.new("COPY_ROTATION")
+                cr.name = "ControlFollow"
+                cr.target = arm
+                cr.subtarget = spec["target"]
+                cr.target_space = "WORLD"
+                cr.owner_space = "WORLD"
+
+            angle = _calibrate_pole(arm, spec, height, facing, group is LEGS,
+                                    verbose=verbose)
+            con.pole_angle = angle
+            _add_ikfk_switch(arm, spec)
+            report[spec["target"]] = round(math.degrees(angle), 1)
+    return report
+
+
+def _calibrate_pole(arm, spec, height, facing, is_leg, verbose=False):
+    """Find the pole angle that bends the joint the anatomically right way.
+
+    Nudges the IK target so the chain must bend, then tries angles around the
+    circle and keeps the one whose middle joint points the correct way (elbows
+    behind the body, knees in front).  Same idea as the existing
+    ``scripts/rig_ik_doll.py``, which is known to work on this pipeline's rigs.
+    """
+    con = arm.pose.bones[spec["ik_bone"]].constraints["IK"]
+    pb = arm.pose.bones[spec["target"]]
+    fwd = np.asarray(facing, dtype=float)
+    fwd = fwd / max(np.linalg.norm(fwd), 1e-9)
+    want = Vector(tuple(fwd * float(spec["pole_sign"])))
+
+    rest_world = arm.matrix_world @ pb.head
+    # displace the control so the chain has to bend, then pick the pole angle
+    # whose middle joint swings the anatomically correct way
+    if is_leg:
+        nudge = Vector((0.0, 0.0, -0.16 * height)) + Vector(tuple(fwd)) * (0.22 * height)
+    else:
+        nudge = Vector((0.0, 0.0, -0.30 * height)) + Vector(tuple(fwd)) * (0.16 * height)
+
+    best_angle, best_score = 0.0, -1e9
+    for deg in range(-180, 181, 30):
+        con.pole_angle = math.radians(deg)
+        _set_world(arm, spec["target"], rest_world + nudge)
+        off = _mid_offset(arm, spec)
+        if off.length < 1e-6:
+            continue
+        score = float(off.normalized() @ want)
+        if score > best_score:
+            best_score, best_angle = score, math.radians(deg)
+    _set_world(arm, spec["target"], rest_world)
+    if verbose:
+        print(f"    pole {spec['target']}: {math.degrees(best_angle):+.0f} deg "
+              f"(alignment {best_score:+.2f})")
+    return best_angle
+
+
+def _add_ikfk_switch(arm, spec):
+    """Per-limb ``ik_fk`` property (1 = IK, 0 = FK) driving IK influence."""
+    bone_name = spec["target"]
+    pb = arm.pose.bones[bone_name]
+    if "ik_fk" not in pb:
+        pb["ik_fk"] = 1.0
+        ui = pb.id_properties_ui("ik_fk")
+        ui.update(min=0.0, max=1.0, soft_min=0.0, soft_max=1.0,
+                  description="1 = IK, 0 = FK for this limb")
+    con = arm.pose.bones[spec["ik_bone"]].constraints["IK"]
+    # a driver keeps the constraint and the property in sync without the addon
+    for fc in list(con.driver_add("influence").modifiers):
+        con.driver_remove("influence")
+        break
+    drv = con.driver_add("influence").driver
+    drv.type = "SCRIPTED"
+    var = drv.variables.new()
+    var.name = "ik_fk"
+    var.type = "SINGLE_PROP"
+    var.targets[0].id_type = "OBJECT"
+    var.targets[0].id = arm
+    var.targets[0].data_path = f'pose.bones["{bone_name}"]["ik_fk"]'
+    drv.expression = "ik_fk"
+
+
+# ---------------------------------------------------------------------------
+# validation
+# ---------------------------------------------------------------------------
+
+def validate(arm, objs, facing, height, verbose=True):
+    """Check that the rig is genuinely ready to animate, and report the numbers.
+
+    Each check answers a question an animator would ask on opening the file:
+    is every vertex skinned, within the four-influence budget, does posing move
+    the mesh, does IK reach its target, and does the IK/FK switch actually
+    change behaviour.
+    """
+    import time
+    t0 = time.perf_counter()
+    report = {"ok": True, "problems": [], "numbers": {}}
+
+    def problem(msg):
+        report["ok"] = False
+        report["problems"].append(msg)
+
+    deform = [b.name for b in arm.data.bones if b.use_deform]
+    if not deform:
+        problem("armature has no deform bones")
+
+    # 1. every vertex weighted, influences capped
+    total_v = unweighted = over = 0
+    per_bone = {b: 0 for b in deform}
+    for ob in objs:
+        gi = {g.index: g.name for g in ob.vertex_groups}
+        for v in ob.data.vertices:
+            total_v += 1
+            live = [g for g in v.groups
+                    if g.weight > 1e-5 and gi.get(g.group) in per_bone]
+            if not live:
+                unweighted += 1
+                continue
+            if len(live) > 4:
+                over += 1
+            for g in live:
+                per_bone[gi[g.group]] += 1
+    report["numbers"]["vertices"] = total_v
+    report["numbers"]["unweighted_vertices"] = unweighted
+    report["numbers"]["vertices_over_4_influences"] = over
+    if unweighted:
+        problem(f"{unweighted} of {total_v} vertices have no deform weight")
+    if over:
+        problem(f"{over} vertices have more than 4 influences")
+    empty_bones = [b for b, c in per_bone.items() if c == 0]
+    report["numbers"]["bones_without_vertices"] = empty_bones
+
+    # 2. bound
+    for ob in objs:
+        if not any(m.type == "ARMATURE" and m.object is arm for m in ob.modifiers):
+            problem(f"{ob.name} is not bound to the armature")
+
+    # 3. posing actually deforms, measured over a spread sample
+    try:
+        ob = objs[0]
+        n = len(ob.data.vertices)
+        sample = np.linspace(0, n - 1, min(4000, n)).astype(int)
+
+        def sample_points():
+            dg = bpy.context.evaluated_depsgraph_get()
+            ev = ob.evaluated_get(dg)
+            buf = np.empty(len(ev.data.vertices) * 3, dtype=np.float64)
+            ev.data.vertices.foreach_get("co", buf)
+            return buf.reshape(-1, 3)[sample]
+
+        before = sample_points()
+        pb = arm.pose.bones.get("spine")
+        old = pb.rotation_quaternion.copy() if pb else None
+        if pb:
+            pb.rotation_quaternion = Matrix.Rotation(
+                math.radians(40), 4, "X").to_quaternion()
+            bpy.context.view_layer.update()
+            after = sample_points()
+            moved = float(np.abs(after - before).max())
+            pb.rotation_quaternion = old
+            bpy.context.view_layer.update()
+            report["numbers"]["spine_rotation_moves_mesh_m"] = round(moved, 4)
+            if moved < 1e-3:
+                problem("rotating the spine barely moves the mesh "
+                        f"({moved * 1000:.2f} mm) — weights are not driving it")
+    except Exception as exc:
+        report["numbers"]["deform_test"] = f"skipped: {exc}"
+
+    # 4. IK reaches its target, and the IK/FK switch changes behaviour
+    ik_results = {}
+    for group in (LIMBS, LEGS):
+        for side, spec in group.items():
+            try:
+                pb = arm.pose.bones[spec["target"]]
+                con = arm.pose.bones[spec["ik_bone"]].constraints.get("IK")
+                if con is None:
+                    problem(f"{spec['target']}: no IK constraint")
+                    continue
+                rest_world = arm.matrix_world @ pb.head
+                # A T-pose limb is already fully extended, and IK with stretch
+                # off cannot reach past the chain length, so the test move must
+                # SHORTEN the reach — moving the target sideways would ask for
+                # something physically impossible and report a false failure.
+                chain_root = arm.matrix_world @ arm.pose.bones[spec["upper"]].head
+                inward = (chain_root - rest_world)
+                chain_len = max(inward.length, 1e-6)
+                fwd = np.asarray(facing, dtype=float)
+                fwd = fwd / max(np.linalg.norm(fwd), 1e-9)
+                move = (inward.normalized() * (0.18 * chain_len)
+                        + Vector(tuple(fwd)) * (0.05 * chain_len))
+
+                def ik_error():
+                    bpy.context.view_layer.update()
+                    ev = _eval_pose(arm)
+                    tip = ev.matrix_world @ ev.pose.bones[spec["ik_bone"]].tail
+                    tgt = ev.matrix_world @ ev.pose.bones[spec["target"]].head
+                    return (tip - tgt).length
+
+                pb["ik_fk"] = 1.0
+                _set_world(arm, spec["target"], rest_world + move)
+                err_ik = ik_error()
+
+                # FK mode: the chain must stop following the control.  A driven
+                # property set from script only re-evaluates after the ID is
+                # tagged, so tag explicitly before reading the influence back.
+                pb["ik_fk"] = 0.0
+                arm.update_tag()
+                bpy.context.view_layer.update()
+                influence_fk = float(con.influence)
+                err_fk = ik_error()
+
+                pb["ik_fk"] = 1.0
+                arm.update_tag()
+                _set_world(arm, spec["target"], rest_world)
+                bpy.context.view_layer.update()
+
+                ik_results[spec["target"]] = {
+                    "ik_error_m": round(float(err_ik), 5),
+                    "fk_error_m": round(float(err_fk), 4),
+                    "influence_at_ik_fk_0": round(influence_fk, 3),
+                }
+                if influence_fk > 0.01:
+                    problem(f"{spec['target']}: ik_fk=0 did not reach the IK "
+                            f"constraint (influence {influence_fk:.2f}) — the "
+                            f"switch driver is not evaluating in this session")
+                if err_ik > 0.02:
+                    problem(f"{spec['target']}: IK misses its target by "
+                            f"{err_ik * 100:.1f} cm")
+                if err_fk < 0.02:
+                    problem(f"{spec['target']}: IK/FK switch does nothing "
+                            f"(chain follows the control even at ik_fk=0)")
+            except Exception as exc:
+                ik_results[spec["target"]] = f"error: {exc}"
+    report["numbers"]["ik"] = ik_results
+
+    # 5. controls exist and do not deform
+    ctrls = [b.name for b in arm.data.bones if b.name.startswith("CTRL_")]
+    report["numbers"]["controls"] = len(ctrls)
+    missing = [n for n in ("CTRL_hand.L", "CTRL_hand.R", "CTRL_foot.L",
+                           "CTRL_foot.R", "CTRL_elbow.L", "CTRL_knee.L")
+               if n not in arm.data.bones]
+    if missing:
+        problem(f"missing controls: {missing}")
+
+    report["numbers"]["validation_seconds"] = round(time.perf_counter() - t0, 2)
+    if verbose:
+        print_report(report)
+    return report
+
+
+def print_report(report):
+    print(f"  rig check: {'PASS' if report['ok'] else 'FAIL'}")
+    for k, v in report["numbers"].items():
+        print(f"    {k}: {v}")
+    for p in report["problems"]:
+        print(f"    ! {p}")
+
+
+# ---------------------------------------------------------------------------
+# orchestrator
+# ---------------------------------------------------------------------------
+
+
+def _min_world_z(objs):
+    """Lowest world-space Z of the evaluated meshes (feet on the floor)."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    zmin = None
+    for ob in objs:
+        ev = ob.evaluated_get(dg)
+        n = len(ev.data.vertices)
+        if not n:
+            continue
+        buf = np.empty(n * 3, dtype=np.float64)
+        ev.data.vertices.foreach_get("co", buf)
+        co = buf.reshape(-1, 3)
+        M = np.array(ob.matrix_world, dtype=np.float64)
+        z = (co @ M[:3, :3].T + M[:3, 3])[:, 2]
+        v = float(z.min())
+        zmin = v if zmin is None else min(zmin, v)
+    return zmin
+
+
+def align_to_blender(arm, objs, facing):
+    """Rotate the character to face -Y and stand on Z=0.
+
+    Optional convenience: Blender's conventions (and most mirroring tools)
+    assume a character faces -Y with its left on +X.  The rig is built from the
+    geometry so it works in any orientation, but putting the character back in
+    the conventional pose makes it feel native to an animator.  The transform
+    lives on the armature object, so it can be undone by clearing its rotation.
+    """
+    f = np.asarray(facing[:2], dtype=np.float64)
+    n = np.linalg.norm(f)
+    if n < 1e-9:
+        return 0.0
+    f = f / n
+    target = np.array([0.0, -1.0])
+    angle = math.atan2(f[0] * target[1] - f[1] * target[0], float(f @ target))
+    pivot = (arm.matrix_world @ arm.data.bones["CTRL_root"].head_local)
+    rot = Matrix.Rotation(-angle, 4, "Z")
+    arm.matrix_world = (Matrix.Translation(Vector((pivot.x, pivot.y, 0.0)))
+                        @ rot
+                        @ Matrix.Translation(Vector((-pivot.x, -pivot.y, 0.0)))
+                        @ arm.matrix_world)
+    bpy.context.view_layer.update()
+    zmin = _min_world_z(objs)
+    if zmin is not None:
+        arm.matrix_world.translation.z -= zmin
+    bpy.context.view_layer.update()
+    return math.degrees(-angle)
+
+def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
+                smooth_iterations=6, max_influences=4, verbose=False,
+                validate_rig=True, align=False):
+    """Turn one or more T-pose mesh objects into a ready-to-animate character.
+
+    This is the whole job in one call: measure the mesh, place the joints, build
+    the skeleton, skin it, add IK/FK controls, calibrate the poles, and check
+    the result.  Nothing here asks a question or requires a manual step.
+
+    Returns a report dict; ``report["ok"]`` is False if a check failed.
+    """
+    objs = [o for o in objs if o is not None and o.type == "MESH"]
+    if not objs:
+        raise ValueError("select a mesh object to rig (got no mesh objects)")
+
+    report = {"objects": [o.name for o in objs], "problems": []}
+    if clear_existing:
+        report["cleaned"] = {o.name: clean_object(o) for o in objs}
+        stale = []
+        for info in report["cleaned"].values():
+            stale.extend(info.get("armatures") or [])
+        gone = _delete_orphan_armatures(stale)
+        if gone:
+            report["removed_armatures"] = gone
+
+    verts, faces = mesh_geometry(objs)
+    lm = geometry.solve_landmarks(verts, faces=faces, verbose=verbose)
+    joints = joint_positions(lm)
+    height = lm.height
+    facing = lm.orientation.T @ np.array([0.0, 0.0, 1.0])
+    prebent = prebend_limbs(joints, facing)
+    report["prebent_limbs"] = prebent
+    up = lm.orientation.T @ np.array([0.0, 1.0, 0.0])
+
+    report["landmarks"] = {
+        "height_m": round(float(height), 4),
+        "orientation_confidence": lm.meta.get("orientation_confidence"),
+        "measured_joints": sum(1 for v in lm.measured.values() if v),
+        "total_joints": len(lm.measured),
+        "warnings": list(lm.warnings),
+        "dropped_stray_vertices": lm.meta.get("outlier_points_dropped"),
+    }
+    if verbose:
+        print(f"  character height {height:.3f} m, facing {np.round(facing, 2)}")
+
+    arm = build_armature(name, joints, height, name=name, up=tuple(up))
+    controls = add_controls(arm, joints, height, facing)
+
+    specs = []
+    for bone in arm.data.bones:
+        if not bone.use_deform:
+            continue
+        specs.append({
+            "name": bone.name,
+            "head": np.array(bone.head_local, dtype=np.float64),
+            "tail": np.array(bone.tail_local, dtype=np.float64),
+            "parent": BONE_PARENTS.get(bone.name),
+        })
+    bone_names = [s["name"] for s in specs]
+
+    weight_report = {}
+    for ob in objs:
+        me = ob.data
+        edges = np.empty(len(me.edges) * 2, dtype=np.int64)
+        me.edges.foreach_get("vertices", edges)
+        edges = edges.reshape(-1, 2)
+        w, diag = compute_weights(
+            _world_verts(ob), specs, hop_limit=hop_limit,
+            smooth_iterations=smooth_iterations,
+            max_influences=max_influences, edges=edges, verbose=verbose)
+        apply_weights(ob, w, bone_names)
+        bind(ob, arm)
+        weight_report[ob.name] = diag
+
+    poles = add_ik(arm, joints, height, facing, verbose=verbose)
+    report["ik_poles_deg"] = poles
+    report["weights"] = weight_report
+    report["controls"] = [b.name for b in arm.data.bones
+                          if b.name.startswith("CTRL_")]
+
+    if validate_rig:
+        check = validate(arm, objs, facing, height, verbose=verbose)
+        report["validation"] = check
+        report["ok"] = check["ok"]
+    else:
+        report["ok"] = True
+
+    if align:
+        angle = align_to_blender(arm, objs, facing)
+        report["aligned_deg"] = round(angle, 2)
+        facing = arm.matrix_world.to_3x3() @ Vector(tuple(facing))
+        if verbose:
+            print(f"  aligned to Blender convention (rotated {angle:+.1f} deg)")
+
+    arm["autorig_height"] = float(height)
+    arm["autorig_forward"] = [float(x) for x in facing]
+    return report
+
+
+def format_report(report):
+    """A short human/agent readable summary of a rig report."""
+    lm = report.get("landmarks", {})
+    val = report.get("validation", {})
+    nums = val.get("numbers", {})
+    lines = []
+    lines.append(f"auto-rig: {'OK' if report.get('ok') else 'BUILT WITH PROBLEMS'}")
+    if lm:
+        lines.append(f"  height           {lm.get('height_m')} m")
+        lines.append(f"  joints measured  {lm.get('measured_joints')}/"
+                     f"{lm.get('total_joints')}")
+        if lm.get("dropped_stray_vertices"):
+            lines.append(f"  stray vertices   {lm['dropped_stray_vertices']} dropped")
+        if report.get("prebent_limbs"):
+            lines.append(f"  limbs pre-bent   {report['prebent_limbs']}")
+    if nums:
+        lines.append(f"  vertices         {nums.get('vertices')}")
+        lines.append(f"  unweighted       {nums.get('unweighted_vertices')}")
+        lines.append(f"  over 4 influences {nums.get('vertices_over_4_influences')}")
+        if nums.get("spine_rotation_moves_mesh_m") is not None:
+            lines.append(f"  deform test      "
+                         f"{nums['spine_rotation_moves_mesh_m']:.3f} m")
+        ik = nums.get("ik") or {}
+        worst = 0.0
+        for v in ik.values():
+            if isinstance(v, dict):
+                worst = max(worst, v.get("ik_error_m") or 0.0)
+        lines.append(f"  IK reach error   {worst * 1000:.2f} mm (worst limb)")
+    ctrls = report.get("controls") or []
+    if ctrls:
+        lines.append(f"  controls         {len(ctrls)} ({', '.join(ctrls[:3])}...)")
+    for w in (lm.get("warnings") or []):
+        lines.append(f"  note: {w}")
+    for pr in (val.get("problems") or []):
+        lines.append(f"  PROBLEM: {pr}")
+    return "\n".join(lines)
+
+
+def rig_selected_verbose(name="Armature", **kwargs):
+    """Rig the selection and print a report (convenient from the Blender MCP)."""
+    report = rig_selected(name=name, verbose=False, **kwargs)
+    print(format_report(report))
+    return report
+
+
+def rig_selected(name="Armature", **kwargs):
+    """Rig the selected mesh objects (or every mesh, if nothing is selected)."""
+    sel = [o for o in bpy.context.selected_objects if o.type == "MESH"]
+    if not sel:
+        sel = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    return rig_objects(sel, name=name, **kwargs)

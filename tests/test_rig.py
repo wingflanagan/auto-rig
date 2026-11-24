@@ -1,0 +1,427 @@
+"""Blender-side tests: build a real humanoid mesh, rig it, check the result.
+
+Runs inside Blender via tests/run_tests.py.  The meshes here are built from
+primitives with known joint positions, so every assertion has ground truth —
+these tests do not depend on any external asset.
+"""
+
+from __future__ import annotations
+
+import math
+
+import bpy
+import numpy as np
+from mathutils import Vector
+
+from synthetic_humanoid import P
+
+H = 1.7
+
+
+def to_blender(p):
+    """canonical (x=left, y=up, z=forward) -> Blender (x, y=-forward, z=up)."""
+    return Vector((float(p[0]), -float(p[2]), float(p[1])))
+
+
+# ---------------------------------------------------------------------------
+# scene / mesh helpers
+# ---------------------------------------------------------------------------
+
+def reset_scene():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
+def _align_z(direction):
+    return Vector((0, 0, 1)).rotation_difference(Vector(direction).normalized())
+
+
+def add_cylinder(p0, p1, r0, r1, name="cyl", segments=20, s=H):
+    """A tapered cylinder between two points given in UNIT-height proportions."""
+    a = to_blender(p0) * s
+    b = to_blender(p1) * s
+    d = b - a
+    bpy.ops.mesh.primitive_cone_add(
+        vertices=segments, radius1=r0 * s, radius2=r1 * s, depth=max(d.length, 1e-4),
+        location=(a + b) * 0.5)
+    ob = bpy.context.object
+    ob.rotation_mode = "QUATERNION"
+    ob.rotation_quaternion = _align_z(d)
+    ob.name = name
+    return ob
+
+
+def add_sphere(centre, r, name="sph", segments=24, rings=16, s=H):
+    bpy.ops.mesh.primitive_uv_sphere_add(
+        segments=segments, ring_count=rings, radius=r * s,
+        location=to_blender(centre) * s)
+    ob = bpy.context.object
+    ob.name = name
+    return ob
+
+
+def add_box(lo, hi, name="box", s=H):
+    lo_b, hi_b = to_blender(lo) * s, to_blender(hi) * s
+    lo_v = Vector((min(lo_b.x, hi_b.x), min(lo_b.y, hi_b.y), min(lo_b.z, hi_b.z)))
+    hi_v = Vector((max(lo_b.x, hi_b.x), max(lo_b.y, hi_b.y), max(lo_b.z, hi_b.z)))
+    centre = (lo_v + hi_v) * 0.5
+    size = hi_v - lo_v
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=centre)
+    ob = bpy.context.object
+    ob.scale = (size.x, size.y, size.z)
+    ob.name = name
+    return ob
+
+
+def join(objs, name="Body"):
+    for ob in bpy.context.scene.objects:
+        ob.select_set(False)
+    for ob in objs:
+        ob.select_set(True)
+    bpy.context.view_layer.objects.active = objs[0]
+    bpy.ops.object.join()
+    body = bpy.context.object
+    body.name = name
+    bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
+    bpy.ops.object.shade_smooth()
+    return body
+
+
+def make_humanoid_object(height=H, name="Body", drop_arm=False):
+    """A primitive-built T-pose humanoid in Blender coords, plus true joints.
+
+    Every dimension is expressed in proportions of height and multiplied by
+    ``height`` exactly once, so the mesh is 1:1 with its ground-truth joints.
+    """
+    reset_scene()
+    s = float(height)
+    parts, gt = [], {}
+
+    parts.append(add_cylinder((0, P["hip_y"], 0), (0, 0.70, 0),
+                              P["waist_r"], P["waist_r"] * 1.02, "torso_low", s=s))
+    parts.append(add_cylinder((0, 0.70, 0), (0, P["neck_y"], 0),
+                              P["waist_r"] * 1.02, P["chest_r"], "torso_up", s=s))
+    parts.append(add_sphere((0, 0.795, 0), P["chest_r"] * 0.99, "shoulders", s=s))
+    parts.append(add_cylinder((0, P["neck_y"], 0), (0, 0.90, 0),
+                              P["neck_r"], P["neck_r"], "neck", s=s))
+    parts.append(add_sphere((0, P["head_y"], 0.004), P["head_r"], "head", s=s))
+
+    gt["pelvis"] = (0, P["hip_y"], 0)
+    gt["spine"] = (0, 0.61, 0)
+    gt["spine1"] = (0, 0.70, 0)
+    gt["chest"] = (0, 0.79, 0)
+    gt["neck"] = (0, P["neck_y"], 0)
+    gt["head"] = (0, 0.90, 0)
+    gt["head_end"] = (0, P["head_y"] + P["head_r"], 0)
+
+    for side, sg in (("L", 1.0), ("R", -1.0)):
+        y = P["shoulder_y"]
+        gt[f"clavicle.{side}"] = (sg * 0.055, 0.795, 0)
+        gt[f"shoulder.{side}"] = (sg * P["shoulder_x"], y, 0)
+        gt[f"elbow.{side}"] = (sg * P["elbow_x"], y, 0)
+        gt[f"wrist.{side}"] = (sg * P["wrist_x"], y, 0)
+        gt[f"hand_end.{side}"] = (sg * P["tip_x"], y, 0)
+        if drop_arm and side == "L":
+            continue
+        parts.append(add_cylinder((sg * P["shoulder_x"], y, 0),
+                                  (sg * P["elbow_x"], y, 0),
+                                  P["arm_r"], P["elbow_r"], f"upperarm_{side}", s=s))
+        parts.append(add_cylinder((sg * P["elbow_x"], y, 0),
+                                  (sg * P["wrist_x"], y, 0),
+                                  P["elbow_r"], P["wrist_r"], f"forearm_{side}", s=s))
+        parts.append(add_box((sg * P["wrist_x"], y - 0.030, -0.020),
+                             (sg * P["tip_x"], y + 0.030, 0.020),
+                             f"hand_{side}", s=s))
+
+    for side, sg in (("L", 1.0), ("R", -1.0)):
+        hx = sg * P["hip_x"]
+        gt[f"hip.{side}"] = (hx, P["hip_y"], 0)
+        gt[f"knee.{side}"] = (hx, P["knee_y"], 0)
+        gt[f"ankle.{side}"] = (hx, P["ankle_y"], 0)
+        gt[f"ball.{side}"] = (hx, 0.012, 0.070)
+        gt[f"toe_end.{side}"] = (hx, 0.010, P["foot_front"])
+        parts.append(add_cylinder((hx, P["hip_y"], 0), (hx, P["knee_y"], 0),
+                                  P["thigh_r"], P["thigh_r"] * 0.82,
+                                  f"thigh_{side}", s=s))
+        parts.append(add_cylinder((hx, P["knee_y"], 0), (hx, P["ankle_y"], 0),
+                                  P["shin_r"] * 1.05, P["shin_r"], f"shin_{side}", s=s))
+        r = P["foot_r"] * 0.8
+        parts.append(add_box((hx - r, 0.0, -P["foot_back"]),
+                             (hx + r, P["ankle_y"] * 1.2, P["foot_front"]),
+                             f"foot_{side}", s=s))
+
+    body = join(parts, name)
+    gt = {k: (v[0] * s, v[1] * s, v[2] * s) for k, v in gt.items()}
+    return body, gt
+
+
+def rig(body, **kw):
+    import autorig
+    kw.setdefault("verbose", False)
+    return autorig.rig([body], **kw)
+
+
+
+# A T-pose limb is fully extended, and IK with stretch off cannot reach past the
+# chain length, so a test must SHORTEN the reach to force a bend.
+JOINT_TO_BONE = {
+    "pelvis": ("pelvis", "head"), "chest": ("chest", "head"),
+    "neck": ("neck", "head"), "head": ("head", "head"),
+    "shoulder.L": ("upper_arm.L", "head"), "elbow.R": ("forearm.R", "head"),
+    "wrist.L": ("hand.L", "head"), "hip.L": ("thigh.L", "head"),
+    "knee.R": ("shin.R", "head"), "ankle.L": ("foot.L", "head"),
+    "shoulder.R": ("upper_arm.R", "head"),
+}
+
+
+def pull_in(arm, spec, fraction=0.35, side_push=0.0):
+    """Move an IK control toward its chain root, which forces the joint to bend."""
+    from autorig.blender_rig import _set_world
+    pb = arm.pose.bones[spec["target"]]
+    rest = arm.matrix_world @ pb.head
+    root = arm.matrix_world @ arm.pose.bones[spec["upper"]].head
+    inward = (root - rest)
+    chain = inward.length
+    target = rest + inward.normalized() * (fraction * chain)
+    if side_push:
+        fwd = Vector(arm["autorig_forward"]).normalized()
+        target = target + fwd.cross(inward.normalized()) * (side_push * chain)
+    _set_world(arm, spec["target"], target)
+    bpy.context.view_layer.update()
+    return rest
+
+
+# ---------------------------------------------------------------------------
+# tests
+# ---------------------------------------------------------------------------
+
+def test_rigs_a_synthetic_humanoid():
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], rep.get("validation", {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    assert len([b for b in arm.data.bones if b.use_deform]) == 22
+    controls = [b.name for b in arm.data.bones if b.name.startswith("CTRL_")]
+    assert "CTRL_root" in controls and "CTRL_hand.L" in controls
+    assert "CTRL_knee.R" in controls
+    n = rep["validation"]["numbers"]
+    assert n["unweighted_vertices"] == 0, n
+    assert n["vertices_over_4_influences"] == 0, n
+    return (f"{n['vertices']} verts, {rep['landmarks']['measured_joints']} joints "
+            f"measured, {len(controls)} controls")
+
+
+def test_joint_positions_match_ground_truth():
+    body, gt = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    worst, worst_name = 0.0, ""
+    for name in ("pelvis", "chest", "neck", "head", "shoulder.L", "elbow.R",
+                 "wrist.L", "hip.L", "knee.R", "ankle.L", "shoulder.R"):
+        bone_name, end = JOINT_TO_BONE[name]
+        bone = arm.data.bones[bone_name]
+        got = arm.matrix_world @ (bone.head_local if end == "head" else bone.tail_local)
+        want = to_blender(gt[name])
+        err = (got - want).length / H
+        if err > worst:
+            worst, worst_name = err, name
+    assert worst < 0.05, f"{worst_name} off by {worst * 100:.1f}% of height"
+    return f"worst bone {worst_name} {worst * 100:.1f}% of height"
+
+
+def test_ik_drives_and_fk_releases():
+    body, _ = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    from autorig.blender_rig import _eval_pose, _set_world
+
+    from autorig.blender_rig import LIMBS
+    spec = LIMBS["L"]
+    pb = arm.pose.bones["CTRL_hand.L"]
+    rest = arm.matrix_world @ pb.head
+    root = arm.matrix_world @ arm.pose.bones["upper_arm.L"].head
+    target = rest + (root - rest).normalized() * (0.35 * (root - rest).length)
+    pb["ik_fk"] = 1.0
+    arm.update_tag()
+    _set_world(arm, "CTRL_hand.L", target)
+    bpy.context.view_layer.update()
+    ev = _eval_pose(arm)
+    reached = (ev.matrix_world @ ev.pose.bones["forearm.L"].tail
+               - (ev.matrix_world @ ev.pose.bones["CTRL_hand.L"].head)).length
+    assert reached < 0.01, f"IK did not reach: {reached * 100:.1f} cm"
+
+    pb["ik_fk"] = 0.0
+    arm.update_tag()
+    bpy.context.view_layer.update()
+    ev = _eval_pose(arm)
+    released = (ev.matrix_world @ ev.pose.bones["forearm.L"].tail
+                - (ev.matrix_world @ ev.pose.bones["CTRL_hand.L"].head)).length
+    assert released > 0.05, f"FK did not release the chain: {released * 100:.1f} cm"
+    return f"IK {reached * 1000:.1f} mm, FK releases {released * 100:.0f} cm"
+
+
+def test_elbows_bend_back_and_knees_bend_forward():
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    from autorig.blender_rig import _mid_offset, _set_world, _eval_pose, LIMBS, LEGS
+
+    fwd = Vector(arm["autorig_forward"]).normalized()
+    for group, label, sign in ((LIMBS, "elbow", -1.0), (LEGS, "knee", 1.0)):
+        for side, spec in group.items():
+            rest = pull_in(arm, spec, 0.35, side_push=0.10)
+            off = _mid_offset(arm, spec)
+            _set_world(arm, spec["target"], rest)
+            bpy.context.view_layer.update()
+            assert off.length > 1e-4, f"{label}.{side} did not bend"
+            d = off.normalized().dot(fwd)
+            assert d * sign > 0.15, (
+                f"{label}.{side} bends the wrong way (dot facing {d:+.2f})")
+    return "elbows backward, knees forward"
+
+
+def test_rerigging_replaces_instead_of_duplicating():
+    body, _ = make_humanoid_object()
+    rig(body)
+    rig(body)
+    arms = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
+    assert len(arms) == 1, f"{len(arms)} armatures after rigging twice"
+    assert len(body.vertex_groups) == 22, len(body.vertex_groups)
+    mods = [m for m in body.modifiers if m.type == "ARMATURE"]
+    assert len(mods) == 1, f"{len(mods)} armature modifiers"
+    return "one armature, 22 groups, one modifier"
+
+
+def test_janky_mesh_still_rigs():
+    """Duplicate verts, stray crumbs and zero-area faces must not stop it."""
+    body, _ = make_humanoid_object()
+    me = body.data
+    n = len(me.vertices)
+    rng = np.random.default_rng(4)
+    me.vertices.add(80)
+    for i in range(n, n + 80):
+        src = me.vertices[int(rng.integers(0, n))].co
+        me.vertices[i].co = src + Vector(tuple(rng.normal(0, 0.9, 3)))
+    me.update()
+    rep = rig(body)
+    assert rep["ok"], rep.get("validation", {}).get("problems")
+    n_val = rep["validation"]["numbers"]
+    assert n_val["unweighted_vertices"] == 0
+    return f"80 stray verts, dropped {rep['landmarks']['dropped_stray_vertices']}"
+
+
+def test_two_objects_share_one_rig():
+    body, _ = make_humanoid_object()
+    # a second garment shell offset slightly outward
+    dup = body.copy()
+    dup.data = body.data.copy()
+    dup.name = "Coat"
+    bpy.context.scene.collection.objects.link(dup)
+    import autorig
+    rep = autorig.rig([body, dup], verbose=False)
+    assert rep["ok"], rep.get("validation", {}).get("problems")
+    arms = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
+    assert len(arms) == 1
+    for ob in (body, dup):
+        assert any(m.type == "ARMATURE" for m in ob.modifiers), ob.name
+        assert len(ob.vertex_groups) == 22, (ob.name, len(ob.vertex_groups))
+    return "both meshes skinned to one armature"
+
+
+def test_missing_arm_degrades_gracefully():
+    body, _ = make_humanoid_object(drop_arm=True)
+    rep = rig(body)
+    problems = (rep.get("validation") or {}).get("problems") or []
+    assert not any("IK misses" in p for p in problems), problems
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    assert "upper_arm.L" in arm.data.bones
+    assert any("arm L" in w for w in rep["landmarks"]["warnings"]), \
+        rep["landmarks"]["warnings"]
+    return "left arm synthesised and flagged"
+
+
+def test_align_to_blender_convention():
+    body, _ = make_humanoid_object()
+    # rotate the whole character 90 degrees so it faces +X
+    bpy.context.view_layer.objects.active = body
+    body.rotation_euler[2] = math.radians(90)
+    bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+    rep = rig(body, align=True)
+    assert rep["ok"], rep.get("validation", {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    fwd = Vector(arm["autorig_forward"]).normalized()
+    assert fwd.y < -0.9, f"not facing -Y after align: {tuple(round(v, 2) for v in fwd)}"
+    # feet on the floor
+    dg = bpy.context.evaluated_depsgraph_get()
+    ev = body.evaluated_get(dg)
+    zs = [(body.matrix_world @ v.co).z for v in ev.data.vertices]
+    assert abs(min(zs)) < 0.01, f"feet {min(zs):.3f} m off the floor"
+    return f"facing {tuple(round(v, 2) for v in fwd)}, feet at {min(zs):.4f}"
+
+
+def test_addon_register_and_unregister():
+    import autorig
+    import autorig.ui as ui
+    ui.unregister() if hasattr(bpy.types.Scene, "autorig") else None
+    autorig.register()
+    assert hasattr(bpy.types.Scene, "autorig")
+    assert hasattr(bpy.types, "AUTORIG_OT_rig") or "autorig.rig" in dir(bpy.ops)
+    autorig.unregister()
+    assert not hasattr(bpy.types.Scene, "autorig")
+    return "registers and unregisters cleanly"
+
+
+def test_operator_rigs_from_the_panel():
+    body, _ = make_humanoid_object()
+    import autorig
+    autorig.register()
+    try:
+        for ob in bpy.context.scene.objects:
+            ob.select_set(ob is body)
+        bpy.context.view_layer.objects.active = body
+        bpy.context.scene.autorig.armature_name = "TestRig"
+        res = bpy.ops.autorig.rig()
+        assert res == {"FINISHED"}, res
+        assert "TestRig" in bpy.data.objects
+        rep = bpy.context.scene.get("autorig_report") or {}
+        assert rep.get("ok"), rep.get("validation", {}).get("problems")
+        # the panel's IK/FK buttons switch the limb
+        res = bpy.ops.autorig.ik_fk(limb="CTRL_hand.L", value=0.0)
+        assert res == {"FINISHED"}, res
+        assert bpy.context.scene.objects["TestRig"].pose.bones["CTRL_hand.L"]["ik_fk"] == 0.0
+    finally:
+        autorig.unregister()
+    return "operator + IK/FK button work"
+
+
+def test_junk_vertices_with_topology_are_ignored():
+    """Disconnected crumbs on a real (faced) mesh must not move the joints."""
+    body, gt = make_humanoid_object()
+    before = None
+    import autorig
+    rep0 = autorig.rig([body], verbose=False)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    before = {b.name: (arm.matrix_world @ b.head_local).copy()
+              for b in arm.data.bones}
+
+    # rebuild the same character and add a cluster of stray vertices behind it
+    body, gt = make_humanoid_object()
+    me = body.data
+    n = len(me.vertices)
+    rng = np.random.default_rng(7)
+    me.vertices.add(60)
+    for i in range(n, n + 60):
+        me.vertices[i].co = Vector((rng.normal(0, 0.25),
+                                    -1.2 + rng.normal(0, 0.25),
+                                    1.0 + rng.normal(0, 0.25)))
+    me.update()
+    rep = autorig.rig([body], verbose=False)
+    assert rep["ok"], rep.get("validation", {}).get("problems")
+    assert rep["landmarks"]["dropped_stray_vertices"] == 60,         rep["landmarks"]["dropped_stray_vertices"]
+    arm = [o for o in bpy.context.scene.objects if o.type == "ARMATURE"][0]
+    worst = 0.0
+    for name, pos in before.items():
+        if name in arm.data.bones:
+            d = ((arm.matrix_world @ arm.data.bones[name].head_local) - pos).length
+            worst = max(worst, d)
+    assert worst < 0.005, f"joints moved {worst * 1000:.1f} mm because of junk"
+    return f"60 crumbs dropped, joints moved {worst * 1000:.2f} mm"

@@ -1,0 +1,208 @@
+"""Blender UI for auto-rig: one button, plus the options worth exposing.
+
+Only imported from :func:`autorig.register`, so the package stays importable
+outside Blender.
+"""
+
+from __future__ import annotations
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
+from bpy.types import Operator, Panel, PropertyGroup
+
+from . import blender_rig
+
+REPORT_KEY = "autorig_report"
+
+
+def _report(context):
+    return context.scene.get(REPORT_KEY, {})
+
+
+def _store_report(context, report):
+    context.scene[REPORT_KEY] = report
+
+
+class AutoRigSettings(PropertyGroup):
+    armature_name: StringProperty(
+        name="Armature Name", default="Armature",
+        description="Name for the generated armature object")
+    clear_existing: BoolProperty(
+        name="Replace Existing Rig", default=True,
+        description="Remove existing vertex groups and armature modifiers first. "
+                    "Leave off to keep another rig's weights intact")
+    align_blender: BoolProperty(
+        name="Align to Blender Convention", default=False,
+        description="Rotate the character to face -Y with the feet on Z=0. "
+                    "Off by default so your asset is not moved")
+    smooth_iterations: FloatProperty(
+        name="Weight Smoothing", default=6.0, min=0.0, max=40.0, step=1.0,
+        description="Laplacian passes over the skin weights. Higher is softer "
+                    "but can bleed influences across a joint")
+    hop_limit: FloatProperty(
+        name="Weight Reach (bone hops)", default=1.0, min=1.0, max=3.0, step=1.0,
+        description="How far along the skeleton a bone may reach. 1 keeps the "
+                    "left leg from pulling the right; 2 is softer and slightly "
+                    "riskier on close-together limbs")
+
+
+class AUTORIG_OT_rig(Operator):
+    """Build a complete IK/FK rig for the selected T-pose humanoid mesh"""
+    bl_idname = "autorig.rig"
+    bl_label = "Auto-Rig Selected"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return any(o.type == "MESH" for o in context.scene.objects) and \
+            context.mode in {"OBJECT", "EDIT"}
+
+    def execute(self, context):
+        s = context.scene.autorig
+        sel = [o for o in context.selected_objects if o.type == "MESH"]
+        if not sel:
+            sel = [o for o in context.scene.objects if o.type == "MESH"]
+            if not sel:
+                self.report({"ERROR"}, "No mesh in the scene to rig")
+                return {"CANCELLED"}
+            self.report({"INFO"}, "Nothing selected — rigging every mesh in the scene")
+
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+
+        try:
+            report = blender_rig.rig_objects(
+                sel, name=s.armature_name, clear_existing=s.clear_existing,
+                hop_limit=int(s.hop_limit),
+                smooth_iterations=int(s.smooth_iterations),
+                verbose=True)
+        except Exception as exc:      # noqa: BLE001 - surface it to the user
+            import traceback
+            traceback.print_exc()
+            self.report({"ERROR"}, f"Auto-rig failed: {exc}")
+            return {"CANCELLED"}
+
+        _store_report(context, report)
+        if not report.get("ok"):
+            self.report({"WARNING"},
+                        "Rig built, but the check found problems — see the panel")
+        else:
+            self.report({"INFO"},
+                        f"Rigged {len(sel)} mesh(es): "
+                        f"{len(report.get('controls', []))} controls, "
+                        f"{report['landmarks']['height_m']:.2f} m tall")
+        return {"FINISHED"}
+
+
+class AUTORIG_OT_ikfk(Operator):
+    """Switch one limb between IK (1) and FK (0)"""
+    bl_idname = "autorig.ik_fk"
+    bl_label = "IK/FK Switch"
+    bl_options = {"REGISTER", "UNDO"}
+
+    limb: StringProperty()
+    value: FloatProperty(default=1.0, min=0.0, max=1.0)
+
+    def execute(self, context):
+        arm = context.object if context.object and context.object.type == "ARMATURE" \
+            else next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
+        if arm is None:
+            self.report({"ERROR"}, "No armature")
+            return {"CANCELLED"}
+        pb = arm.pose.bones.get(self.limb)
+        if pb is None or "ik_fk" not in pb:
+            self.report({"ERROR"}, f"{self.limb} has no IK/FK switch")
+            return {"CANCELLED"}
+        pb["ik_fk"] = self.value
+        # a driven property only re-evaluates after the ID is tagged, which is
+        # exactly what a panel click should guarantee
+        arm.update_tag()
+        context.view_layer.update()
+        return {"FINISHED"}
+
+
+class AUTORIG_PT_panel(Panel):
+    bl_label = "Auto-Rig"
+    bl_idname = "AUTORIG_PT_panel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Auto-Rig"
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.autorig
+
+        col = layout.column(align=True)
+        col.prop(s, "armature_name")
+        col.prop(s, "clear_existing")
+        col.prop(s, "align_blender")
+        col.prop(s, "hop_limit")
+        col.prop(s, "smooth_iterations")
+
+        layout.separator()
+        row = layout.row()
+        row.scale_y = 1.6
+        row.operator("autorig.rig", icon="ARMATURE_DATA")
+
+        rep = _report(context)
+        if not rep:
+            layout.label(text="Put a T-pose character in the scene", icon="INFO")
+            return
+
+        layout.separator()
+        box = layout.box()
+        lm = rep.get("landmarks", {})
+        ok = rep.get("ok")
+        box.label(text="Ready to animate" if ok else "Built with warnings",
+                  icon="CHECKMARK" if ok else "ERROR")
+        if lm:
+            box.label(text=f"Height {lm.get('height_m')} m")
+            box.label(text=f"Joints measured "
+                           f"{lm.get('measured_joints')}/{lm.get('total_joints')}")
+            conf = lm.get("orientation_confidence")
+            if conf is not None:
+                box.label(text=f"Orientation confidence {conf:.2f}")
+
+        w = rep.get("weights") or {}
+        if w:
+            first = next(iter(w.values()))
+            box.label(text=f"Unweighted verts {first.get('unweighted_vertices')}")
+            box.label(text=f"Max influences {first.get('max_influences_used')}")
+
+        val = rep.get("validation") or {}
+        nums = val.get("numbers", {})
+        if nums.get("spine_rotation_moves_mesh_m") is not None:
+            box.label(text=f"Deform test {nums['spine_rotation_moves_mesh_m']:.3f} m")
+
+        for p in (lm.get("warnings") or [])[:4]:
+            box.label(text=p, icon="INFO")
+        for p in (val.get("problems") or [])[:6]:
+            box.label(text=p, icon="ERROR")
+
+        layout.separator()
+        col = layout.column(align=True)
+        col.label(text="IK / FK per limb")
+        for limb in ("CTRL_hand.L", "CTRL_hand.R", "CTRL_foot.L", "CTRL_foot.R"):
+            row = col.row(align=True)
+            row.label(text=limb.replace("CTRL_", ""))
+            op = row.operator("autorig.ik_fk", text="IK")
+            op.limb = limb
+            op.value = 1.0
+            op = row.operator("autorig.ik_fk", text="FK")
+            op.limb = limb
+            op.value = 0.0
+
+
+classes = (AutoRigSettings, AUTORIG_OT_rig, AUTORIG_OT_ikfk, AUTORIG_PT_panel)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.autorig = bpy.props.PointerProperty(type=AutoRigSettings)
+
+
+def unregister():
+    del bpy.types.Scene.autorig
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)

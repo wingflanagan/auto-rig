@@ -1,0 +1,155 @@
+# How it works, and the evidence behind each decision
+
+This is the reasoning record. Every design choice here was made because a
+simpler one measurably failed on the target input — a 164,025-vertex AI
+reconstruction with mixed winding, a fused torso/arm silhouette, baggy sleeves
+and flat blade-like hands.
+
+## 1. Orientation: why not "the longest axis is up"?
+
+Because for a T-pose it is a coin flip. The reference character is 1.700 m tall
+and 1.647 m across the arms — a 3% difference. Any bbox heuristic ("the longest
+axis", "the axis with the most vertices") picks wrong as soon as the arms are
+slightly wide, or merged into the torso.
+
+So orientation is chosen by *structure*. All 24 axis-aligned orientations are
+scored on five signals:
+
+| signal | weight | why it is reliable |
+| --- | --- | --- |
+| depth is a small fraction of height | 1.45 | a human is never as deep as it is tall; a limb axis would be |
+| two legs split at the midline low down | 1.35 | legs create a real void; a limb axis has none |
+| arms make the silhouette widest near the top | 1.15 | the widest horizontal slice of a T-pose is at shoulder height |
+| narrow head above a narrow neck at the top end | 1.05 | a hand tapers to a point with nothing wider beyond it |
+| the lowest slice sticks out toward the face | 0.80 | toes point forward |
+| feet and head both sit near the body midline | 1.25 | along a limb axis both "ends" are hands, half a body off-centre |
+
+Weights came from watching which term actually separated the candidates. The last
+one was added specifically because a wide skirt made the arm-span term fail: a
+human is a vertical column, and that is true even when a garment is triangular.
+
+Verified on the reference asset: correct orientation, score 4.76 vs 4.02 for the
+runner-up, and `world +Z → canonical up` exactly. Verified on 24 synthetic
+rotations, a 3× scale change, a translation of 100 m, and a 0.01× scale.
+
+## 2. Joints: measured where the mesh is, not placed from a template
+
+Every joint is a *centroid of the mesh cross-section that contains it*:
+
+- **limb joints** (wrist, ankle) are the narrowest points of the limb's
+  thickness profile; **elbows and knees** are the narrowest points between
+  them, in the middle of the limb;
+- **spine joints** sit on the midline at heights interpolated between the hip
+  and the neck, with Z taken from the actual slice centroid, so they follow a
+  leaning or hunched torso;
+- **the hip** is the median of three independent estimates (crotch + 5%, the
+  knee/ankle midpoint doubled, and the anthropometric 0.52 H) — on the reference
+  asset all three agree within 1 cm;
+- **the midline** is a weighted 2-means over the *lower body only*, because the
+  arms wreck a global median. With one arm missing, a global median moved the
+  midline 5 cm and put a knee 8 cm off; the lower-body midline does not.
+
+### Trust, not hope
+
+A measurement is only used when it is *prominent and populated*:
+
+- the dip must be deeper than its shoulders by a relative amount — on a limb
+  that tapers smoothly from thigh to ankle, the thinnest bin is anywhere at the
+  bottom of the taper, and trusting it cost 9 cm;
+- the bin must contain a meaningful share of the points — AI meshes are unevenly
+  sampled, and a handful of stray points in a sparse bin fakes a narrow waist;
+- a crotch measurement outside 0.43–0.55 H is rejected as a garment hem.
+
+When a measurement is rejected, the anthropometric ratio is used and the joint
+is marked `measured=False`, so the report can say exactly which joints are
+measured and which are ratios. On the reference asset 15 of 29 were measured;
+the rest are ratios, and the rig is correct anyway.
+
+Measured accuracy against synthetic ground truth: **mean 1.3% of body height,
+worst joint 3.6%**, stable across 24 orientations, 0.01×–37× scale, and
+non-uniform resampling.
+
+## 3. Junk geometry
+
+Three approaches were tried, two were wrong:
+
+1. **Per-axis sigma trimming** — amputates the hands. The lateral distribution of
+   a T-pose is bimodal (spine peak plus two arms), so arms sit >6 robust sigma
+   from the median and get "trimmed" away. Removed; it left the wrist 30 cm
+   short.
+2. **Spatial-isolation trimming** — preferentially removes the outermost points,
+   which are exactly the fingertips and toe tips that define the extents.
+3. **Connected components** — correct. Junk in generated meshes is *unconnected*
+   geometry: loose vertices and crumbs with no faces. A legitimate separate part
+   (a hat, a detached boot) has hundreds of vertices and survives; a crumb has
+   one and does not. Costs 0.03 s on 150,000 triangles.
+
+For inputs with no faces at all there is no topology to use, so a bounded
+isolation peel is applied instead. That path is best-effort and says so: a
+*clustered* blob of junk is indistinguishable from a held prop without
+topology, so on face-less point clouds accuracy is not guaranteed — only that
+nothing fails.
+
+Additionally the floor and height come from a *dense* part of the vertical
+distribution: a sparse tail above the head or below the feet is clipped. A real
+head's top 0.5% of vertices spans about 2 cm; a handful of strays spans tens of
+centimetres, and that distinction is testable.
+
+## 4. Weighting: why not bone heat
+
+Blender's `ARMATURE_AUTO` (bone heat) fails on the target input. Measured on the
+reference asset:
+
+```
+Warning: Bone Heat Weighting: failed to find solution for one or more bones
+ARMATURE_AUTO result: {'FINISHED'}   # "finished" while most bones got nothing
+```
+
+It needs a clean surface to diffuse over, and it returns partial weights silently
+— the worst kind of failure, because the rig *looks* bound. So weights are
+computed directly:
+
+- distance to each bone **segment** (a capsule, not a point),
+- a bone may only influence a vertex within **one skeleton hop** of that
+  vertex's nearest bone — this is what stops the left thigh pulling the right,
+  and it is a graph property, not a geometric guess,
+- inverse-distance⁴ falloff, top four influences, normalised,
+- six Laplacian passes over the mesh edges to remove hard seams.
+
+Then capping is by *index*, not by a value threshold: ties at the cut-off value
+let a fifth influence through, and engines accept at most four.
+
+Result on the reference asset: 0 unweighted vertices, 0 over four influences,
+every bone populated, 2.2 influences per vertex on average.
+
+## 5. The IK singularity nobody mentions
+
+A perfectly straight two-bone chain has no preferred bend direction. Blender's
+solver will often leave it straight and simply fail to reach the target — the
+hand stops short and nothing looks broken. This is invisible on real characters
+(nobody stands with perfectly straight limbs) and guaranteed on clean or
+synthetic geometry, which is why the synthetic tests found it and the real asset
+did not: that mesh happens to have a 13.7° knee bend.
+
+Every production rig pre-bends the limbs slightly. This one bends a straight
+elbow or knee by 3° along the anatomically correct direction (elbows backward,
+knees forward) before binding — a couple of millimetres of joint movement.
+
+Poles are then calibrated empirically: the IK target is displaced, the chain is
+forced to bend, and pole angles around the circle are scored by whether the
+middle joint points the right way. Verified outcome: elbows backward
+(`dot · facing` = −0.23 and −0.38), knees forward.
+
+## 6. What "verified" means here
+
+- 25 Blender tests and 13 pure-geometry tests, all passing.
+- The reference AI asset rigged end to end: 164,025 vertices, 22 deform bones,
+  9 controls, IK error ≤ 0.03 mm, IK/FK switch releases the chain (8.7 cm hand,
+  15.1 cm foot), spine rotation moves the mesh 0.43 m.
+- Posed checks rendered and inspected by eye: arms down (shoulder and sleeve hold
+  volume), deep squat (knees bend forward, jeans follow), hands to the chest
+  (elbows behind the body), side views (toes point the same way as the face,
+  `dot` = 1.00).
+- The add-on installed from its zip into a clean Blender configuration, enabled,
+  and ran from its own operator — with nothing from the source tree on
+  `sys.path`.

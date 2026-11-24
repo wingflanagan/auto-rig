@@ -1,0 +1,212 @@
+# Auto-Rig — automatic IK/FK rigging for T-pose humanoids in Blender
+
+Point it at a T-posed character and it produces a rig you can animate
+immediately: a human skeleton, IK arms and legs with pole targets, FK spine, and
+skin weights. No prompts, no bone painting, no menu spelunking.
+
+It is built for **AI-generated geometry** — meshes that are blob-like,
+non-manifold, inconsistently wound, unevenly sampled, off-centre, mis-scaled, or
+carrying stray vertices. Those cases are handled and reported, not crashed on.
+
+Verified end to end on a real 164,025-vertex AI reconstruction (Blender 5.3,
+macOS): 0 unweighted vertices, 0 vertices over the four-influence budget, IK
+reaching its target within 0.03 mm, elbows bending backward and knees forward.
+
+---
+
+## What you get
+
+A basic human armature — no face, no fingers, 22 deforming bones:
+
+```
+pelvis → spine → spine1 → chest → neck → head
+   ├── clavicle.L/R → upper_arm → forearm → hand
+   └── thigh.L/R → shin → foot → toe
+```
+
+and nine controls, all non-deforming, so posing never deforms the mesh by
+accident:
+
+| control | what it does |
+| --- | --- |
+| `CTRL_root` | moves the whole character |
+| `CTRL_hand.L/R` | IK target for the wrist — drag to place the hand |
+| `CTRL_elbow.L/R` | pole target — swings which way the elbow bends |
+| `CTRL_foot.L/R` | IK target for the ankle — drag to place the foot |
+| `CTRL_knee.L/R` | pole target — swings which way the knee bends |
+
+Spine, neck, head, clavicles, hands and toes are FK: rotate them directly.
+
+**IK/FK per limb.** Each IK control carries an `ik_fk` property: `1` = IK,
+`0` = FK. It drives the IK constraint's influence, so you can also blend
+between them (0.5 = half). Switch it from the panel buttons, the
+Object Properties, or by keyframing `ik_fk`.
+
+---
+
+## Install
+
+### 1. The add-on (recommended)
+
+One command:
+
+```sh
+cd /path/to/ai-auto-rig
+./autorig_cli.py --install-addon
+```
+
+It builds and installs the add-on into Blender, enables it, and saves your
+preferences. Restart Blender if the tab does not appear. Uses `$AUTORIG_BLENDER`
+or `$BLENDER` if set, otherwise finds Blender automatically.
+
+Or install by hand:
+
+1. `./scripts/build_addon.py` → creates `dist/autorig-0.1.0.zip`
+2. In Blender: **Edit → Preferences → Add-ons → ⌄ (top right) → Install from Disk…**
+3. Pick `dist/autorig-0.1.0.zip`, then tick the checkbox next to
+   **Auto-Rig: T-pose Humanoid**.
+
+Then open the **3D Viewport**, press **N**, and choose the **Auto-Rig** tab.
+
+Requirements: Blender 4.2 or newer (developed and verified on 5.3).
+Nothing to `pip install` — it uses the `numpy` that ships with Blender.
+
+### 2. Command line
+
+```sh
+./autorig_cli.py character.glb                  # → character_rigged.blend
+./autorig_cli.py character.glb --render preview # + four PNG views
+./autorig_cli.py character.fbx -o hero.blend --align
+```
+
+It locates Blender and re-runs itself inside it, so you only need a shell.
+`.glb`, `.gltf`, `.fbx`, `.obj` and `.blend` are accepted. If several meshes are
+in the file, the largest is rigged (the rest are named in the output). Exit code
+is `0` only if the built-in checks passed.
+
+Useful flags: `--align` (rotate the character to face −Y with its feet on
+Z = 0), `--hop-limit`, `--smooth`, `--json report.json`, `--armature-name`.
+
+### 3. From an MCP agent / any Blender Python context
+
+With the add-on enabled, `autorig` is importable inside Blender:
+
+```python
+import autorig
+autorig.rig_selected_verbose()      # rigs the selection, prints a report
+```
+
+Or without the add-on, put this project on `sys.path` first.
+
+If you use the Blender MCP, this is a single `execute_blender_code` call — see
+[docs/MCP.md](docs/MCP.md).
+
+---
+
+## Use
+
+**Add-on:** select your T-pose character (or select nothing — it will use every
+mesh in the scene), press **N → Auto-Rig → Auto-Rig Selected**. The panel then
+shows what it measured and anything it had to fall back on.
+
+**Then animate:**
+
+1. Select the armature, enter **Pose Mode**.
+2. Drag `CTRL_hand.*` / `CTRL_foot.*` to place hands and feet; the limbs follow.
+3. Move `CTRL_elbow.*` / `CTRL_knee.*` to change which way a joint bends.
+4. Rotate the spine, neck, head, hands and toes directly (FK).
+5. Keyframe. For IK limbs keyframe the controls, not the bones.
+
+**A note on the T-pose.** The rig is built from your mesh's own geometry, so it
+does not care which way the character faces. If you want the Blender
+convention (facing −Y, feet on Z = 0) — worth doing before you start
+animating — either tick **Align to Blender Convention** in the panel or pass
+`--align` on the command line.
+
+---
+
+## How it deals with bad geometry
+
+Everything below is measured, and anything that was skipped is reported in the
+panel and in `report["landmarks"]["warnings"]`.
+
+| problem in the input | what happens |
+| --- | --- |
+| character faces any direction, any scale, any position | orientation is inferred from body structure (leg split, wide-at-the-shoulders silhouette, narrow head over a neck, toes pointing forward), not from "the longest axis" |
+| arms merged into the torso, or one arm missing | the limb is laid out anthropometrically and flagged; the rest of the rig is unaffected |
+| a skirt or long coat hides the crotch | the crotch measurement is rejected as implausible and the hip is triangulated from the crotch ratio, knee and ankle |
+| stray vertices, crumbs, loose geometry | disconnected geometry is dropped (topology-based); a sparse tail of strays above the head or below the feet is clipped |
+| left and right disagree (janky limbs) | the trustworthy side is mirrored so the rig stays symmetric |
+| perfectly straight arms/legs | a 3° pre-bend is added: a straight two-bone chain is an IK singularity and will not bend |
+| existing rig on the mesh | its vertex groups, armature modifier and orphaned armature are removed first (toggleable) |
+| bone-heat weighting fails (it does, on this kind of mesh) | weights are computed directly from bone-segment distance, gated by skeleton topology, then smoothed along mesh edges |
+
+---
+
+## The built-in check
+
+Every rig is validated before the tool says it is done, and the numbers are
+reported:
+
+- every vertex has at least one deform weight — no vertex collapses to the origin
+- no vertex exceeds four influences (the glTF/game-engine budget)
+- every deform bone actually has vertices
+- rotating the spine moves the mesh
+- each IK control reaches its target, and the IK/FK switch really releases the chain
+- controls exist and do not deform
+
+If a check fails, the tool still gives you the rig and tells you what failed
+rather than refusing.
+
+---
+
+## Tests
+
+```sh
+# pure geometry, no Blender needed (13 tests)
+python3 tests/run_tests.py
+
+# everything, including the Blender-side rig suite (25 tests)
+/Applications/Blender.app/Contents/MacOS/Blender --background \
+    --factory-startup --python tests/run_tests.py
+```
+
+The Blender suite builds humanoids from primitives with *known* joint positions
+and asserts the rig against that ground truth: joint placement, symmetry, IK
+reach, elbow/knee bend direction, re-rigging, two meshes on one skeleton, a
+missing arm, stray vertices, and add-on registration.
+
+---
+
+## Known limits
+
+- **No fingers, no face.** By design: a basic human armature.
+- **Hands are as good as your mesh.** The reference AI reconstruction produces
+  flat, blade-like hands; the rig gives them a bone, but it cannot invent
+  knuckles.
+- **Weights are distance-based, not geodesic.** On a mesh where two limbs touch
+  (arms welded to the torso, legs fused at the knee) the weights follow
+  proximity. Skeleton-topology gating prevents left/right cross-talk, but a
+  genuinely fused limb needs a mesh fix.
+- **Not a retargeting tool.** It builds a rig for the pose it is given; it does
+  not apply motion capture.
+- **One character per armature.** Multiple meshes rig fine; multiple *characters*
+  in one scene need `rig([objs])` called per character.
+
+---
+
+## Layout
+
+```
+autorig/
+  geometry.py     joint finding and orientation — pure numpy, no bpy, unit-tested
+  blender_rig.py  skeleton, skinning, IK, validation
+  ui.py           the add-on panel and operators
+  render.py       preview renders
+autorig_cli.py    one-command CLI (finds Blender and re-runs inside it)
+scripts/
+  build_addon.py  zip the add-on
+  pose_test.py    render posed deformation checks
+tests/            geometry + Blender suites, and the test runner
+docs/             how it works, and the MCP recipe
+```
