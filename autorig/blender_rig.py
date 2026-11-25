@@ -186,55 +186,6 @@ def joint_positions(lm, obj_matrix=None):
     return out
 
 
-def prebend_limbs(joints, facing, min_degrees=3.0):
-    """Put a tiny bend into straight elbows and knees.
-
-    A perfectly straight two-bone chain is a singularity for an IK solver: every
-    bend direction is equally valid, so Blender will often refuse to bend it at
-    all and the hand or foot never reaches its control.  Real characters never
-    stand perfectly straight, which is why this only shows up on clean or
-    synthetic geometry.  Bending the middle joint by ~3 degrees costs a couple
-    of millimetres of joint placement and gives the solver a definite answer.
-
-    The bend goes along the anatomically correct direction (elbows backward,
-    knees forward), the same side the pole target uses.
-    """
-    fwd = np.asarray(facing, dtype=float)
-    n = np.linalg.norm(fwd)
-    if n < 1e-9:
-        return 0
-    fwd = fwd / n
-    fixed = 0
-    for base, sign in (("elbow", -1.0), ("knee", 1.0)):
-        for side in ("L", "R"):
-            mid_key, hip_key, end_key = f"{base}.{side}", f"{'shoulder' if base == 'elbow' else 'hip'}.{side}", f"{'wrist' if base == 'elbow' else 'ankle'}.{side}"
-            if mid_key not in joints:
-                continue
-            root = np.asarray(joints[hip_key], dtype=float)
-            mid = np.asarray(joints[mid_key], dtype=float)
-            end = np.asarray(joints[end_key], dtype=float)
-            v1, v2 = mid - root, end - mid
-            n1, n2 = np.linalg.norm(v1), np.linalg.norm(v2)
-            if n1 < 1e-6 or n2 < 1e-6:
-                continue
-            cos = float(np.clip(v1 @ v2 / (n1 * n2), -1.0, 1.0))
-            angle = math.degrees(math.acos(cos))       # 0 = perfectly straight
-            if angle >= min_degrees:
-                continue
-            chord = end - root
-            chord_n = chord / max(np.linalg.norm(chord), 1e-9)
-            bend = fwd * sign
-            bend = bend - chord_n * float(bend @ chord_n)
-            nb = np.linalg.norm(bend)
-            if nb < 1e-6:
-                continue
-            bend = bend / nb
-            offset = math.tan(math.radians(min_degrees)) * min(n1, n2)
-            joints[mid_key] = mid + bend * offset
-            fixed += 1
-    return fixed
-
-
 def build_armature(names, joints, height, name="Armature", up=(0.0, 0.0, 1.0)):
     """Create the deform skeleton.  Returns the armature object."""
     arm_data = bpy.data.armatures.new(name)
@@ -1044,9 +995,15 @@ def align_to_blender(arm, objs, facing):
         return 0.0
     f = f / n
     target = np.array([0.0, -1.0])
+    # angle is the rotation ABOUT Z that carries `f` onto `target`:
+    #   Rz(t) maps (x, y) -> (x cos t - y sin t, x sin t + y cos t)
+    # so t = atan2(f x target, f . target) and it is applied as-is.  (Negating
+    # it happens to be harmless for a 180 degree turn, which is the case a
+    # character facing the wrong way most often needs — and that is exactly why
+    # the sign error survived until a 90 degree case was tested.)
     angle = math.atan2(f[0] * target[1] - f[1] * target[0], float(f @ target))
     pivot = (arm.matrix_world @ arm.data.bones["CTRL_root"].head_local)
-    rot = Matrix.Rotation(-angle, 4, "Z")
+    rot = Matrix.Rotation(angle, 4, "Z")
     arm.matrix_world = (Matrix.Translation(Vector((pivot.x, pivot.y, 0.0)))
                         @ rot
                         @ Matrix.Translation(Vector((-pivot.x, -pivot.y, 0.0)))
@@ -1056,7 +1013,7 @@ def align_to_blender(arm, objs, facing):
     if zmin is not None:
         arm.matrix_world.translation.z -= zmin
     bpy.context.view_layer.update()
-    return math.degrees(-angle)
+    return math.degrees(angle)
 
 def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
                 smooth_iterations=6, max_influences=4, verbose=False,
@@ -1088,8 +1045,12 @@ def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
     joints = joint_positions(lm)
     height = lm.height
     facing = lm.orientation.T @ np.array([0.0, 0.0, 1.0])
-    prebent = prebend_limbs(joints, facing)
-    report["prebent_limbs"] = prebent
+    # Hinge direction is guaranteed in geometry.enforce_hinge_direction, which
+    # is a superset of the old fixed pre-bend: it also corrects a joint that
+    # bows the wrong way, not merely one that is perfectly straight.
+    report["hinge_corrections"] = [
+        {"joint": name, "moved_mm": round(dist * 1000.0, 2)}
+        for name, dist in lm.meta.get("hinge_corrections", [])]
     up = lm.orientation.T @ np.array([0.0, 1.0, 0.0])
 
     report["landmarks"] = {

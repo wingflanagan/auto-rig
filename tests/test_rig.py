@@ -35,18 +35,49 @@ def _align_z(direction):
     return Vector((0, 0, 1)).rotation_difference(Vector(direction).normalized())
 
 
-def add_cylinder(p0, p1, r0, r1, name="cyl", segments=20, s=H):
-    """A tapered cylinder between two points given in UNIT-height proportions."""
+def add_cylinder(p0, p1, r0, r1, name="cyl", segments=20, s=H, rings=12):
+    """A tapered tube from p0 to p1 with geometry all along its length.
+
+    Built directly rather than with primitive_cone_add: that primitive creates
+    only the two end rings, so the "cylinder" is a hollow tube with no surface
+    in between.  A mesh like that cannot represent a leg, and slice statistics
+    taken from it are meaningless — which is how a fixture artefact once looked
+    like an ankle bug.
+    """
     a = to_blender(p0) * s
     b = to_blender(p1) * s
-    d = b - a
-    bpy.ops.mesh.primitive_cone_add(
-        vertices=segments, radius1=r0 * s, radius2=r1 * s, depth=max(d.length, 1e-4),
-        location=(a + b) * 0.5)
-    ob = bpy.context.object
-    ob.rotation_mode = "QUATERNION"
-    ob.rotation_quaternion = _align_z(d)
-    ob.name = name
+    axis = b - a
+    length = axis.length
+    if length < 1e-9:
+        length = 1e-6
+    n = axis / length
+    helper = Vector((0, 0, 1)) if abs(n.z) < 0.9 else Vector((1, 0, 0))
+    u = n.cross(helper).normalized()
+    v = n.cross(u).normalized()
+
+    verts, faces = [], []
+    for i in range(rings + 1):
+        t = i / rings
+        centre = a + axis * t
+        r = r0 * s + (r1 * s - r0 * s) * t
+        for k in range(segments):
+            th = 2 * math.pi * k / segments
+            verts.append(centre + (u * math.cos(th) + v * math.sin(th)) * r)
+    for i in range(rings):
+        for k in range(segments):
+            k2 = (k + 1) % segments
+            i0, i1 = i * segments, (i + 1) * segments
+            faces.append((i0 + k, i0 + k2, i1 + k2, i1 + k))
+    # caps
+    faces.append(tuple(range(segments - 1, -1, -1)))
+    base = rings * segments
+    faces.append(tuple(base + k for k in range(segments)))
+
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata([tuple(p) for p in verts], [], faces)
+    mesh.update()
+    ob = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(ob)
     return ob
 
 
@@ -263,23 +294,83 @@ def test_ik_drives_and_fk_releases():
 
 
 def test_elbows_bend_back_and_knees_bend_forward():
+    """REGRESSION: knees bowed backward and the IK faithfully followed.
+
+    The original test nudged each IK control sideways as well as inward, which
+    forces the bend into the pole plane and hides the problem.  An animator
+    dragging a foot straight up toward the hip does not do that, so this test
+    now pulls straight along the chain and checks the direction at several
+    depths.  It is what the user was actually doing when the knees went wrong.
+    """
     body, _ = make_humanoid_object()
     rep = rig(body)
     arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
-    from autorig.blender_rig import _mid_offset, _set_world, _eval_pose, LIMBS, LEGS
+    from autorig.blender_rig import _mid_offset, _set_world, LIMBS, LEGS
 
     fwd = Vector(arm["autorig_forward"]).normalized()
     for group, label, sign in ((LIMBS, "elbow", -1.0), (LEGS, "knee", 1.0)):
         for side, spec in group.items():
-            rest = pull_in(arm, spec, 0.35, side_push=0.10)
-            off = _mid_offset(arm, spec)
+            pb = arm.pose.bones[spec["target"]]
+            rest = arm.matrix_world @ pb.head
+            root = arm.matrix_world @ arm.pose.bones[spec["upper"]].head
+            inward = root - rest
+            for frac in (0.25, 0.45, 0.65):
+                _set_world(arm, spec["target"], rest + inward * frac)
+                bpy.context.view_layer.update()
+                off = _mid_offset(arm, spec)
+                assert off.length > 1e-4, f"{label}.{side} did not bend at {frac}"
+                d = off.normalized().dot(fwd)
+                assert d * sign > 0.15, (
+                    f"{label}.{side} bends the wrong way when pulled straight "
+                    f"to {frac:.0%} (dot facing {d:+.2f}, want sign {sign:+.0f})")
             _set_world(arm, spec["target"], rest)
             bpy.context.view_layer.update()
-            assert off.length > 1e-4, f"{label}.{side} did not bend"
+    return "straight pull: elbows back, knees forward at 25/45/65%"
+
+
+def test_rest_pose_hinges_point_the_right_way():
+    """The joint bow itself must be anatomically correct, before any posing.
+
+    On the real asset the ankle landmark sat ~8 cm forward because the ankle's
+    cross-section centroid includes the whole foot; that skewed the hip->ankle
+    chord until the knee appeared to bow backwards.  Checking the bow at rest
+    catches the cause rather than the symptom.
+    """
+    body, gt = make_humanoid_object()
+    rep = rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    fwd = Vector(arm["autorig_forward"]).normalized()
+    for base, sign, root_bone, mid_bone in (
+            ("knee", 1.0, "thigh", "shin"),
+            ("elbow", -1.0, "upper_arm", "forearm")):
+        for side in ("L", "R"):
+            b = arm.data.bones
+            root = arm.matrix_world @ b[f"{root_bone}.{side}"].head_local
+            mid = arm.matrix_world @ b[f"{mid_bone}.{side}"].head_local
+            end = arm.matrix_world @ b[f"{mid_bone}.{side}"].tail_local
+            chord = end - root
+            cn = chord / max(chord.length, 1e-9)
+            off = mid - (root + cn * float((mid - root).dot(cn)))
             d = off.normalized().dot(fwd)
-            assert d * sign > 0.15, (
-                f"{label}.{side} bends the wrong way (dot facing {d:+.2f})")
-    return "elbows backward, knees forward"
+            assert d * sign > 0.05, (
+                f"{base}.{side} bows the wrong way at rest "
+                f"(dot facing {d:+.2f}, want sign {sign:+.0f})")
+    return "knees bow forward, elbows bow back at rest"
+
+
+def test_foot_does_not_drag_the_ankle_forward():
+    """A foot that sticks out forward must not move the ankle with it."""
+    body, gt = make_humanoid_object()
+    rep = rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    for side in ("L", "R"):
+        want = to_blender(gt[f"ankle.{side}"])
+        got = arm.matrix_world @ arm.data.bones[f"foot.{side}"].head_local
+        depth_err = abs((got - want).dot(Vector((0, 1, 0))))
+        assert depth_err < 0.035, (
+            f"ankle.{side} is {depth_err * 100:.1f} cm off in depth — the foot "
+            "geometry pulled the joint out of the leg")
+    return "ankle depth within 3.5 cm of truth"
 
 
 def test_rerigging_replaces_instead_of_duplicating():
@@ -642,3 +733,27 @@ def test_widget_scale_operator_resizes():
     finally:
         autorig.unregister()
     return f"resize {before:.2f} -> {after:.2f}, 9 controls selectable"
+
+
+def test_align_works_at_every_turn_angle():
+    """REGRESSION: align() was 90 degrees off for anything but a half turn.
+
+    The rotation sign was inverted, which is invisible when the character needs
+    exactly 180 degrees (the common case, and the one the reference asset
+    needed) but wrong by twice the angle otherwise.  Turn the character by 90,
+    180 and 270 degrees and check each lands facing -Y.
+    """
+    for degrees in (90, 180, 270, -90):
+        body, _ = make_humanoid_object()
+        bpy.context.view_layer.objects.active = body
+        body.rotation_euler[2] = math.radians(degrees)
+        bpy.ops.object.transform_apply(location=False, rotation=True, scale=False)
+        rep = rig(body, align=True)
+        assert rep["ok"], (rep.get("validation") or {}).get("problems")
+        arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+        fwd = Vector(arm["autorig_forward"]).normalized()
+        assert fwd.y < -0.9, (
+            f"turned {degrees} deg: aligned to {tuple(round(v, 2) for v in fwd)}, "
+            "expected to face -Y")
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+    return "facing -Y after 90/180/270/-90 degree turns"

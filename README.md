@@ -156,7 +156,9 @@ panel and in `report["landmarks"]["warnings"]`.
 | a skirt or long coat hides the crotch | the crotch measurement is rejected as implausible and the hip is triangulated from the crotch ratio, knee and ankle |
 | stray vertices, crumbs, loose geometry | disconnected geometry is dropped (topology-based); a sparse tail of strays above the head or below the feet is clipped |
 | left and right disagree (janky limbs) | the trustworthy side is mirrored so the rig stays symmetric |
-| perfectly straight arms/legs | a 3° pre-bend is added: a straight two-bone chain is an IK singularity and will not bend |
+| perfectly straight arms/legs | a ~2° pre-bend is added: a straight two-bone chain is an IK singularity and will not bend |
+| knees or elbows that bow the wrong way | the hinge direction is corrected to the anatomical side (knees forward, elbows back) and reported |
+| a foot that skews the leg axis | the ankle is placed from the shin above the foot, so foot geometry cannot drag the joint |
 | existing rig on the mesh | its vertex groups, armature modifier and orphaned armature are removed first (toggleable) |
 | bone-heat weighting fails (it does, on this kind of mesh) | weights are computed directly from bone-segment distance, gated by skeleton topology, then smoothed along mesh edges |
 
@@ -189,7 +191,7 @@ rather than refusing.
 # pure geometry, no Blender needed (13 tests)
 python3 tests/run_tests.py
 
-# everything, including the Blender-side rig suite (28 tests)
+# everything, including the Blender-side rig suite (37 tests)
 /Applications/Blender.app/Contents/MacOS/Blender --background \
     --factory-startup --python tests/run_tests.py
 ```

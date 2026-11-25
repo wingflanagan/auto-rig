@@ -327,15 +327,46 @@ class SliceProfile:
         return np.where(ok, out, np.nan)
 
     def centroid_at(self, value):
-        """Interpolated slice centroid + thickness at an arbitrary position."""
+        """Slice centroid + thickness at an arbitrary position.
+
+        Interpolates between the nearest valid bins on each side rather than
+        snapping to whichever is closest: on an unevenly sampled surface the
+        nearest populated bin can be far away and belong to a different body
+        part (this is how a foot once moved the ankle joint 8 cm forward).
+        """
         b = self.bin_at(value)
         if self.valid[b]:
             return self.centroid[b].copy(), float(self.thickness[b])
         idx = np.where(self.valid)[0]
         if len(idx) == 0:
             return np.zeros(2), 0.0
-        near = idx[np.argmin(np.abs(idx - b))]
+        below = idx[idx < b]
+        above = idx[idx > b]
+        if len(below) and len(above):
+            lo, hi = int(below.max()), int(above.min())
+            span = max(hi - lo, 1)
+            t = float(np.clip((b - lo) / span, 0.0, 1.0))
+            cen = self.centroid[lo] * (1.0 - t) + self.centroid[hi] * t
+            th = self.thickness[lo] * (1.0 - t) + self.thickness[hi] * t
+            return cen, float(th)
+        near = int(below.max()) if len(below) else int(above.min())
         return self.centroid[near].copy(), float(self.thickness[near])
+
+    def centroid_in_band(self, lo, hi):
+        """Weighted mean slice centroid over a range of positions.
+
+        Averaging a band is far steadier than sampling one height: a single
+        height can land in a gap between rings of a sparse mesh, or inside a
+        garment fold, and returns nonsense.
+        """
+        sel = self.valid & (self.center_pos >= lo) & (self.center_pos <= hi)
+        if not sel.any():
+            return None
+        wts = self.weight[sel]
+        total = float(wts.sum())
+        if total <= 0:
+            return None
+        return (self.centroid[sel] * wts[:, None]).sum(axis=0) / total
 
 
 def _thickness_profile(coord, others, w, bins=96):
@@ -798,6 +829,68 @@ def _robust_extent(values, tail_frac=0.005, thin_factor=0.08, min_tail=8):
     return lo, hi, clipped
 
 
+def enforce_hinge_direction(joints, facing, min_bow_frac=0.020):
+    """Guarantee knees bow forward and elbows bow backward.
+
+    A human knee and elbow are hinges: the knee's mid-joint travels toward the
+    facing direction when the foot is pulled up (a squat), and the elbow's
+    travels away from it when the hand comes to the chest.  That direction is a
+    fact about the body, but it is *not* reliably recoverable from janky
+    geometry — loose trousers, a foot that skews the leg axis, or a ratio-
+    fallback landmark can leave the joint bowing the wrong way, and an IK solver
+    will faithfully bend whatever way it is told.
+
+    So the bow is corrected here, minimally: the component along the facing
+    direction is clamped to the anatomically correct side with a small minimum,
+    while any lateral component (bow legs, knocked knees) is preserved.  The
+    correction is deliberately small — a couple of centimetres at most — because
+    it is only there to define which side the joint bends toward.
+
+    Returns the list of joints that were moved.
+    """
+    fwd = np.asarray(facing, dtype=float)
+    n = np.linalg.norm(fwd)
+    if n < 1e-9:
+        return []
+    fwd = fwd / n
+
+    fixed = []
+    for base, sign, root_key, end_key in (
+            ("knee", 1.0, "hip", "ankle"),
+            ("elbow", -1.0, "shoulder", "wrist")):
+        for side in ("L", "R"):
+            mid_key = f"{base}.{side}"
+            r_key, e_key = f"{root_key}.{side}", f"{end_key}.{side}"
+            if not all(k in joints for k in (mid_key, r_key, e_key)):
+                continue
+            root = np.asarray(joints[r_key], dtype=float)
+            mid = np.asarray(joints[mid_key], dtype=float)
+            end = np.asarray(joints[e_key], dtype=float)
+            chord = end - root
+            chord_len = float(np.linalg.norm(chord))
+            if chord_len < 1e-9:
+                continue
+            chord_n = chord / chord_len
+            # facing, projected perpendicular to the chord
+            f = fwd - chord_n * float(fwd @ chord_n)
+            fn = float(np.linalg.norm(f))
+            if fn < 1e-6:
+                continue
+            f = f / fn
+            off = mid - (root + chord_n * float((mid - root) @ chord_n))
+            lateral = off - f * float(off @ f)
+            along = sign * float(off @ f)          # positive = correct side
+            if along >= min_bow_frac * chord_len:
+                continue                            # already leaning correctly
+            bow = min_bow_frac * chord_len          # ~2 degrees on a limb
+            new_mid = (root + chord_n * float((mid - root) @ chord_n)
+                       + lateral + f * (sign * bow))
+            moved = float(np.linalg.norm(new_mid - mid))
+            joints[mid_key] = new_mid
+            fixed.append((mid_key, round(moved, 4)))
+    return fixed
+
+
 def solve_landmarks(vertices, weights=None, faces=None, orientation=None,
                     verbose=False):
     """Place every joint at the centre of the mesh cross-section that contains it.
@@ -1075,7 +1168,23 @@ def solve_landmarks(vertices, weights=None, faces=None, orientation=None,
                 return np.array([cen[0], yy, cen[1]])
 
             joints["knee.%s" % side] = leg_at(info["knee_y"])
-            joints["ankle.%s" % side] = leg_at(info["ankle_y"])
+            # The ankle's own cross-section includes the whole foot, whose mass
+            # sits in front of the leg, so its centroid lands several
+            # centimetres forward of the true ankle.  On the reference asset
+            # that was +2.3 cm vs -4.8 cm for the shin just above — enough to
+            # slant the hip->ankle chord forward and make the knee look like it
+            # bows backwards.  Take the lateral/depth position from the shin
+            # axis above the foot and keep only the measured height.
+            band_lo = min(max(info["ankle_y"] * 1.6, 0.085 * h),
+                          info["knee_y"] * 0.75)
+            band_hi = min(max(band_lo + 0.10 * h, 0.20 * h),
+                          info["knee_y"] * 0.95)
+            shin_c = prof.centroid_in_band(band_lo, band_hi)
+            if shin_c is None:
+                shin_c, _ = prof.centroid_at(band_lo)
+            shin_c = np.array([shin_c[0], 0.0, shin_c[1]])
+            joints["ankle.%s" % side] = np.array(
+                [shin_c[0], info["ankle_y"], shin_c[2]])
             thigh_c = leg_at(max(crotch_y - 0.06 * h, info["ankle_y"] + 0.01 * h))
             joints["hip.%s" % side] = np.array([thigh_c[0], hip_y, thigh_c[2]])
             measured["hip.%s" % side] = True
@@ -1113,6 +1222,14 @@ def solve_landmarks(vertices, weights=None, faces=None, orientation=None,
                 warnings.append("%s.%s: mirrored from measured %s.%s"
                                 % (base, b, base, a))
 
+    # ---- 7. hinge directions are a fact about the body -----------------
+    # Run last so symmetry repair cannot reintroduce a wrong-way joint.
+    fwd_canonical = np.array([0.0, 0.0, 1.0])      # canonical +Z is forward
+    hinge_fixed = enforce_hinge_direction(joints, fwd_canonical)
+    for name, dist in hinge_fixed:
+        warnings.append("%s: bow corrected %.1f mm so it bends the right way"
+                        % (name, dist * 1000.0))
+
     meta = {
         "height": h, "x_midline": x0, "crotch_y": crotch_y, "arm_y": arm_y,
         "torso_half_width": torso_half, "neck_y": neck_y, "hip_y": hip_y,
@@ -1122,6 +1239,7 @@ def solve_landmarks(vertices, weights=None, faces=None, orientation=None,
         "floor_y": y0, "outlier_points_dropped": n_dropped,
         "tail_clipped": tail_clipped,
         "vertices_input": n0, "vertices_used": len(v),
+        "hinge_corrections": hinge_fixed,
     }
     lm = Landmarks(joints=joints, height=h, orientation=R,
                    measured=measured, meta=meta, warnings=warnings)

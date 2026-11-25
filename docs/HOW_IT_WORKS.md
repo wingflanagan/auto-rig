@@ -122,6 +122,57 @@ let a fifth influence through, and engines accept at most four.
 Result on the reference asset: 0 unweighted vertices, 0 over four influences,
 every bone populated, 2.2 influences per vertex on average.
 
+## 4b. Hinge direction is a fact about the body, not a measurement
+
+Knees and elbows are hinges. A knee's mid-joint travels **toward** the facing
+direction when the foot is pulled up (a squat); an elbow's travels **away** from
+it when the hand comes to the chest. That is anatomy, and it is not reliably
+recoverable from janky geometry.
+
+Second bug found in the field ("the knees bend the wrong way, now"): the knee
+landmarks on the reference asset sat **behind** the hip→ankle line, so the IK
+faithfully bent them backwards. Cause: the **ankle** landmark was 8 cm too far
+forward, because at ankle height (0.039 H) the cross-section centroid includes
+the whole foot (z = +0.023) while the shin axis just above it is z = −0.048. A
+chord drawn to a forward-skewed ankle makes a correctly-placed knee look like it
+bows backwards.
+
+Two changes:
+
+- the ankle's lateral/depth position now comes from the **shin band above the
+  foot** (a weighted mean over a range of heights, not a single sample), so foot
+  geometry cannot drag the joint out of the leg;
+- `enforce_hinge_direction()` guarantees the hinge: the component of the joint's
+  bow along the facing direction is clamped to the correct side with a ~2°
+  minimum, while any lateral component (bow legs, knocked knees) is preserved.
+  Correction is a couple of centimetres at most, and it is reported.
+
+Verified on the reference asset: knees pulled straight toward the hip now give
+`dot(facing) = +0.93…+0.97` (forward) and elbows `-0.86…-0.97` (back), at 25%
+and 45% of the reach. Both were re-checked in a side-view render.
+
+**Why the tests missed it.** The original test nudged each IK control *sideways*
+as well as inward. A sideways nudge forces the bend into the pole plane and
+hides a wrong-way joint. An animator dragging a foot straight up does not do
+that. The test now pulls straight, at three depths, and additionally checks the
+bow direction at rest — because that is where the fault originated.
+
+## 4c. Two more measurement traps found the same way
+
+- **`centroid_at` snapped to the nearest populated bin.** On a mesh with gaps
+  between vertex rings, the nearest bin can belong to a different body part —
+  this is how a foot moved an ankle. It now interpolates between the nearest
+  valid bin on each side, and the ankle uses a band average instead of a point.
+- **The test fixture was a hollow tube.** `primitive_cone_add` creates only the
+  two end rings, so the synthetic "leg" had no surface in between and slice
+  statistics from it were meaningless. The fixture now builds tubes with real
+  ring geometry along their length.
+
+Also fixed while here: `align_to_blender` had an **inverted rotation sign**,
+which is invisible at exactly 180° (the common case, and what the reference
+asset needed) but wrong by twice the angle otherwise. Now tested at 90, 180, 270
+and −90 degrees.
+
 ## 5. The IK singularity nobody mentions (and the bug it caused)
 
 A perfectly straight two-bone chain has no preferred bend direction. Blender's
@@ -205,10 +256,10 @@ length-relative sizing would make the pole targets (short bones) invisible.
 
 ## 7. What "verified" means here
 
-- 34 Blender tests and 13 pure-geometry tests, all passing, including a
-  regression test that fails if the rig ever deforms the mesh at rest again,
-  and tests that every control carries a gizmo and that gizmos survive a
-  save/reload round-trip.
+- 37 Blender tests and 13 pure-geometry tests, all passing, including
+  regression tests that fail if the rig ever deforms the mesh at rest again, if
+  a knee or elbow bends the wrong way under a straight pull, if the ankle is
+  dragged forward by the foot, or if alignment is wrong at any turn angle.
 - The reference AI asset rigged end to end: 164,025 vertices, 22 deform bones,
   9 controls, IK error ≤ 0.03 mm, IK/FK switch releases the chain (8.7 cm hand,
   15.1 cm foot), spine rotation moves the mesh 0.43 m, rest-pose mesh drift
