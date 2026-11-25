@@ -12,15 +12,44 @@ from bpy.types import Operator, Panel, PropertyGroup
 
 from . import blender_rig
 
-REPORT_KEY = "autorig_report"
+REPORT_KEY = "autorig_report_json"
 
 
 def _report(context):
-    return context.scene.get(REPORT_KEY, {})
+    """The last rig report, parsed from JSON.
+
+    The report is stored as a JSON string rather than as a custom property
+    directly: Blender's ID-property system cannot represent the nested
+    dictionaries and mixed lists the report contains, and assigning one crashes
+    Blender outright (seen as an idp_from_PyMapping segfault).  JSON is also
+    exactly what the CLI and the MCP path want.
+    """
+    import json
+    raw = context.scene.get(REPORT_KEY)
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {}
 
 
 def _store_report(context, report):
-    context.scene[REPORT_KEY] = report
+    import json
+
+    def clean(obj):
+        if isinstance(obj, dict):
+            return {str(k): clean(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [clean(v) for v in obj]
+        if isinstance(obj, (str, bool, int, float)) or obj is None:
+            return obj
+        return str(obj)
+
+    from . import __version__
+    payload = clean(report)
+    payload["tool_version"] = __version__
+    context.scene[REPORT_KEY] = json.dumps(payload)
 
 
 class AutoRigSettings(PropertyGroup):
@@ -329,7 +358,7 @@ class AUTORIG_PT_panel(Panel):
             box.label(text=f"Max influences {first.get('max_influences_used')}")
 
         val = rep.get("validation") or {}
-        nums = val.get("numbers", {})
+        nums = val.get("numbers") or {}
         if nums.get("spine_rotation_moves_mesh_m") is not None:
             box.label(text=f"Deform test {nums['spine_rotation_moves_mesh_m']:.3f} m")
         if nums.get("rest_mesh_drift_mm") is not None:

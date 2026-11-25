@@ -476,7 +476,9 @@ def test_operator_rigs_from_the_panel():
         res = bpy.ops.autorig.rig()
         assert res == {"FINISHED"}, res
         assert "TestRig" in bpy.data.objects
-        rep = bpy.context.scene.get("autorig_report") or {}
+        import autorig.ui as _ui
+        rep = _ui._report(bpy.context)
+        assert rep, "the operator stored no report for the panel"
         assert rep.get("ok"), rep.get("validation", {}).get("problems")
         # the panel's IK/FK buttons switch the limb
         res = bpy.ops.autorig.ik_fk(limb="CTRL_hand.L", value=0.0)
