@@ -757,3 +757,141 @@ def test_align_works_at_every_turn_angle():
             "expected to face -Y")
         bpy.ops.wm.read_factory_settings(use_empty=True)
     return "facing -Y after 90/180/270/-90 degree turns"
+
+
+# ---------------------------------------------------------------------------
+# animation
+# ---------------------------------------------------------------------------
+
+def _mesh_centroid(obj):
+    dg = bpy.context.evaluated_depsgraph_get()
+    ev = obj.evaluated_get(dg)
+    n = len(ev.data.vertices)
+    buf = np.empty(n * 3, dtype=np.float64)
+    ev.data.vertices.foreach_get("co", buf)
+    return buf.reshape(-1, 3).mean(axis=0)
+
+
+def _place_world(arm, bone, world_pos):
+    """Move a control so its head lands at `world_pos` (armature world space).
+
+    The dependency graph is updated after each placement: setting a child's
+    matrix reads its parent's *current* pose matrix, so placing a parent and a
+    child in one go without an update silently uses a stale parent and offsets
+    the child.
+    """
+    pb = arm.pose.bones[bone]
+    m = pb.matrix.copy()
+    m.translation = arm.matrix_world.inverted() @ Vector(world_pos)
+    pb.matrix = m
+    bpy.context.view_layer.update()
+
+
+def _key_all_controls(arm, frame):
+    for pb in arm.pose.bones:
+        if pb.name.startswith("CTRL_"):
+            pb.keyframe_insert("location", frame=frame, group=pb.name)
+            pb.keyframe_insert("rotation_quaternion", frame=frame, group=pb.name)
+
+
+def test_keyframed_controls_animate_the_mesh():
+    """A rig that cannot be animated is not a rig.
+
+    Guards the whole point of the tool: pose a control at one frame, pose it
+    differently at another, and the evaluated mesh must actually move between
+    them.  The user reported the opposite happening, so this is now covered.
+    """
+    body, _ = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    scene = bpy.context.scene
+    rest = {b: (arm.matrix_world @ arm.data.bones[b].head_local).copy()
+            for b in ("CTRL_root", "CTRL_hand.L", "CTRL_hand.R")}
+
+    poses = {1: 0.0, 30: -0.22, 60: 0.0}
+    for frame, dz in poses.items():
+        scene.frame_set(frame)
+        for bone in rest:
+            _place_world(arm, bone, rest[bone] + Vector((0, 0, dz)))
+        bpy.context.view_layer.update()
+        _key_all_controls(arm, frame)
+
+    zs = []
+    for frame in (1, 15, 30, 45, 60):
+        scene.frame_set(frame)
+        bpy.context.view_layer.update()
+        zs.append(float(_mesh_centroid(body)[2]))
+    moved = max(zs) - min(zs)
+    assert moved > 0.02, f"mesh barely moved across the animation ({moved * 1000:.1f} mm)"
+    # and it must return: the animation interpolates rather than sticking
+    assert abs(zs[0] - zs[-1]) < 0.01, f"pose did not return at the end: {zs}"
+    assert zs[2] < zs[0] - 0.02, f"mid pose not lower: {zs}"
+    return f"mesh travelled {moved * 100:.1f} cm and returned"
+
+
+def test_ik_controls_animate_through_the_driver():
+    """Keying an IK control must move the limb, driver and all."""
+    body, _ = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    scene = bpy.context.scene
+    start = (arm.matrix_world @ arm.data.bones["CTRL_hand.L"].head_local).copy()
+
+    for frame, dz in ((1, 0.0), (40, -0.35)):
+        scene.frame_set(frame)
+        _place_world(arm, "CTRL_hand.L", start + Vector((0, 0, dz)))
+        bpy.context.view_layer.update()
+        arm.pose.bones["CTRL_hand.L"].keyframe_insert("location", frame=frame)
+
+    heights = []
+    for frame in (1, 20, 40):
+        scene.frame_set(frame)
+        bpy.context.view_layer.update()
+        ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        heights.append(float((ev.matrix_world @ ev.pose.bones["forearm.L"].tail).z))
+    assert heights[0] - heights[2] > 0.20, f"wrist did not follow keys: {heights}"
+    assert heights[1] < heights[0] - 0.05, f"no interpolation mid-way: {heights}"
+    return f"wrist {heights[0]:.2f} -> {heights[2]:.2f} m"
+
+
+def test_animation_diagnostic_detects_both_cases():
+    """The diagnostic must pass a real animation and fail a stuck one."""
+    import importlib.util
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "scripts", "diagnose_animation.py")
+    spec = importlib.util.spec_from_file_location("diagnose_animation", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    body, _ = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    scene = bpy.context.scene
+    rest = (arm.matrix_world @ arm.data.bones["CTRL_root"].head_local).copy()
+
+    # a real animation: passes
+    for frame, dz in ((1, 0.0), (30, -0.20)):
+        scene.frame_set(frame)
+        _place_world(arm, "CTRL_root", rest + Vector((0, 0, dz)))
+        bpy.context.view_layer.update()
+        _key_all_controls(arm, frame)
+    good = mod.diagnose(rig=arm, mesh=body)
+
+    # now collapse every key onto one frame: must be reported as broken
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    body, _ = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    scene = bpy.context.scene
+    rest = (arm.matrix_world @ arm.data.bones["CTRL_root"].head_local).copy()
+    for dz in (0.0, -0.20):
+        scene.frame_set(1)                      # never advances
+        _place_world(arm, "CTRL_root", rest + Vector((0, 0, dz)))
+        bpy.context.view_layer.update()
+        _key_all_controls(arm, 1)
+    bad = mod.diagnose(rig=arm, mesh=body)
+
+    assert good is True, "diagnostic rejected a valid animation"
+    assert bad is False, "diagnostic accepted a single-frame 'animation'"
+    return "passes a real animation, catches all-keys-on-one-frame"

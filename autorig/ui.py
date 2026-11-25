@@ -182,6 +182,67 @@ class AUTORIG_OT_select_controls(Operator):
         return {"FINISHED"}
 
 
+def action_summary(arm):
+    """(n_curves, sorted keyframe list) for the armature's action, or (0, [])."""
+    ad = arm.animation_data if arm else None
+    if ad is None or ad.action is None:
+        return 0, []
+    action = ad.action
+    frames, curves = set(), 0
+    try:                                             # legacy fcurves
+        curves += len(action.fcurves)
+        for fc in action.fcurves:
+            frames.update(round(k.co[0], 3) for k in fc.keyframe_points)
+    except Exception:
+        pass
+    try:                                             # slotted actions (4.4+)
+        for layer in action.layers:
+            for strip in layer.strips:
+                try:
+                    bags = strip.channelbags
+                except Exception:
+                    bags = []
+                for bag in bags:
+                    curves += len(bag.fcurves)
+                    for fc in bag.fcurves:
+                        frames.update(round(k.co[0], 3) for k in fc.keyframe_points)
+    except Exception:
+        pass
+    return curves, sorted(frames)
+
+
+class AUTORIG_OT_key_controls(Operator):
+    """Insert a keyframe on every control at the current frame"""
+    bl_idname = "autorig.key_controls"
+    bl_label = "Key All Controls"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        arm = context.object if context.object and context.object.type == "ARMATURE" \
+            else next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
+        if arm is None:
+            self.report({"ERROR"}, "No armature")
+            return {"CANCELLED"}
+
+        # keys every control whatever is selected: pressing "i" keys only the
+        # *selected* bones, which silently does nothing when the selection has
+        # moved on or nothing is selected at all
+        frame = context.scene.frame_current
+        n = 0
+        for pb in arm.pose.bones:
+            if not pb.name.startswith("CTRL_"):
+                continue
+            pb.keyframe_insert("location", frame=frame, group=pb.name)
+            pb.keyframe_insert("rotation_quaternion", frame=frame, group=pb.name)
+            pb.keyframe_insert("scale", frame=frame, group=pb.name)
+            n += 1
+        curves, frames = action_summary(arm)
+        self.report({"INFO"},
+                    f"Keyed {n} controls at frame {frame}; "
+                    f"action now has {len(frames)} keyed frame(s)")
+        return {"FINISHED"}
+
+
 class AUTORIG_PT_panel(Panel):
     bl_label = "Auto-Rig"
     bl_idname = "AUTORIG_PT_panel"
@@ -213,6 +274,26 @@ class AUTORIG_PT_panel(Panel):
         row = layout.row(align=True)
         row.operator("autorig.widget_scale", icon="FULLSCREEN_ENTER")
         row.operator("autorig.select_controls", icon="RESTRICT_SELECT_OFF")
+
+        # --- animation state, so "am I actually keying anything?" is visible
+        arm = next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
+        curves, frames = action_summary(arm)
+        abox = layout.box()
+        if curves == 0:
+            abox.label(text="No keyframes yet", icon="KEY_HLT")
+        else:
+            abox.label(text=f"{len(frames)} keyed frame(s), {curves} channels",
+                       icon="KEY_HLT")
+            if len(frames) > 1:
+                abox.label(text=f"frames {frames[0]:.0f} – {frames[-1]:.0f}")
+            else:
+                abox.label(text="all keys on ONE frame — playback cannot move",
+                           icon="ERROR")
+            end = context.scene.frame_end
+            if frames and frames[-1] > end:
+                abox.label(text=f"keys go past frame_end ({end:.0f})", icon="ERROR")
+        r = abox.row(align=True)
+        r.operator("autorig.key_controls", icon="KEYFRAME_INSERT")
 
         rep = _report(context)
         if not rep:
@@ -266,7 +347,8 @@ class AUTORIG_PT_panel(Panel):
 
 
 classes = (AutoRigSettings, AUTORIG_OT_rig, AUTORIG_OT_ikfk,
-           AUTORIG_OT_widget_scale, AUTORIG_OT_select_controls, AUTORIG_PT_panel)
+           AUTORIG_OT_widget_scale, AUTORIG_OT_select_controls,
+           AUTORIG_OT_key_controls, AUTORIG_PT_panel)
 
 
 def register():

@@ -203,6 +203,37 @@ missing arm, stray vertices, and add-on registration.
 
 ---
 
+## Animating
+
+1. Pose Mode on the armature.
+2. Select the control and move it (or use **Select Controls** to grab them all).
+3. At each frame, insert a key. **`I` keys only the *selected* bones**, so the
+   panel has **Key All Controls**, which keys all nine regardless of selection.
+4. Play. The panel shows how many keyed frames exist and warns if every key
+   landed on one frame.
+
+### "I keyframe but the figure doesn't move"
+
+Run the diagnostic on the file — it checks each requirement in order and
+measures whether the mesh actually moves between frames:
+
+```sh
+/Applications/Blender.app/Contents/MacOS/Blender --background yourfile.blend \
+    --python scripts/diagnose_animation.py
+```
+
+It reports the action, the bound action **slot**, the keyframe count and frames,
+the scene range, and the measured vertex motion between frames. The usual
+causes, in order of frequency:
+
+- **the frame never advanced**, so every key went to the same frame — playback
+  is then a single static pose (the diagnostic names this explicitly);
+- **nothing was selected** when `I` was pressed, so no channels were keyed (use
+  **Key All Controls**);
+- **keys live outside the scene's frame range**;
+- an **action with no slot bound** — a Blender 4.4+ pitfall when an action is
+  assigned by script, where the action exists but evaluates to nothing.
+
 ## If the controls look wrong
 
 - **Controls appear as plain bones, no boxes/arrows.** Check that

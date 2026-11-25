@@ -68,6 +68,18 @@ parse text.
 4. Save: `bpy.ops.wm.save_as_mainfile(filepath="character_rigged.blend")`
 5. Optionally pose and render to check it by eye — see `scripts/pose_test.py`.
 
+## Checking an animation
+
+`autorig` ships a diagnostic for "I keyframed but nothing moves":
+
+```python
+import importlib.util
+spec = importlib.util.spec_from_file_location(
+    "diag", "/path/to/ai-auto-rig/scripts/diagnose_animation.py")
+diag = importlib.util.module_from_spec(spec); spec.loader.exec_module(diag)
+diag.diagnose()          # prints a PASS/FAIL report, returns True/False/None
+```
+
 ## Notes
 
 - The add-on and the MCP do not conflict: the add-on is a UI wrapper around the
