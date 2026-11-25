@@ -39,6 +39,12 @@ class AutoRigSettings(PropertyGroup):
         name="Weight Smoothing", default=6.0, min=0.0, max=40.0, step=1.0,
         description="Laplacian passes over the skin weights. Higher is softer "
                     "but can bleed influences across a joint")
+    lock_limb_rotation: BoolProperty(
+        name="Lock Limb Rotation", default=True,
+        description="Stop the shin/forearm/thigh/upper arm from being rotated "
+                    "by hand. With IK active a manual rotation only twists the "
+                    "limb (corkscrew) instead of bending it. Turn this off if "
+                    "you want to pose those bones in FK mode")
     widget_scale: FloatProperty(
         name="Control Size", default=1.0, min=0.3, max=3.0, step=10,
         description="Size of the control gizmos. Raise it if the handles are "
@@ -80,6 +86,7 @@ class AUTORIG_OT_rig(Operator):
                 hop_limit=int(s.hop_limit),
                 smooth_iterations=int(s.smooth_iterations),
                 widget_scale=float(s.widget_scale),
+                lock_limb_rotation=bool(s.lock_limb_rotation),
                 verbose=True)
         except Exception as exc:      # noqa: BLE001 - surface it to the user
             import traceback
@@ -265,6 +272,7 @@ class AUTORIG_PT_panel(Panel):
         col.prop(s, "hop_limit")
         col.prop(s, "smooth_iterations")
         col.prop(s, "widget_scale")
+        col.prop(s, "lock_limb_rotation")
 
         layout.separator()
         row = layout.row()

@@ -168,12 +168,15 @@ def _root_widget():
 
 
 def _swing_widget():
-    """An octahedron: visually distinct from the limb rings on the move controls."""
-    o = [(0.0, 0.55, 0.0), (0.55, 0.0, 0.0), (0.0, 0.0, 0.55),
-         (-0.55, 0.0, 0.0), (0.0, 0.0, -0.55), (0.0, -0.55, 0.0)]
-    faces = [(0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 1),
-             (5, 2, 1), (5, 3, 2), (5, 4, 3), (5, 1, 4)]
-    return o, faces
+    """A small bead on a stem: a DRAG handle for the bend plane.
+
+    Rotation is locked on these controls, so the shape must not suggest
+    twisting.  A bead with a stem reads as "pull me sideways", which is exactly
+    what moving the pole does.
+    """
+    bead = _ring(0.30, 0.055, segments=16, plane="XZ")
+    stem = _beam((0.0, -0.55, 0.0), (0.0, -0.18, 0.0), 0.030)
+    return _merge(bead, stem)
 
 
 def _box_widget():

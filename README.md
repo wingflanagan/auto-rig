@@ -33,8 +33,8 @@ accident:
 | `CTRL_root` | orange box around the pelvis | moves the whole character |
 | `CTRL_hand.L/R` | ring + arrow at the wrist | IK target — drag to place the hand |
 | `CTRL_foot.L/R` | ring + post at the ankle | IK target — drag to place the foot |
-| `CTRL_elbow.L/R` | diamond beside the elbow | pole — swings which way the elbow bends |
-| `CTRL_knee.L/R` | diamond beside the knee | pole — swings which way the knee bends |
+| `CTRL_elbow.L/R` | small bead beside the elbow | bend-plane finisher — **drag sideways only** (travel-limited) |
+| `CTRL_knee.L/R` | small bead beside the knee | bend-plane finisher — **drag sideways only** (travel-limited) |
 
 Controls are **not bare bones**: each one draws a custom gizmo, so there is a
 large, obvious thing to click instead of a thin bone buried in the mesh. Gizmos
@@ -130,6 +130,33 @@ shows what it measured and anything it had to fall back on.
 0. Tip: **Select Controls** in the panel selects all nine controls at once, so
    you can grab the whole figure without hunting for bones.
 
+### How to bend a knee or elbow
+
+**Move the foot or the hand.** That is the whole trick, and it is the reliable
+way:
+
+- to bend a knee, raise/move `CTRL_foot` — the knee bends forward and the foot
+  follows;
+- to bend an elbow, bring `CTRL_hand` toward the chest — the elbow bends
+  backward.
+
+Measured on the reference asset: moving the foot through forward/sideways/up
+keeps the knee pointing forward (`dot` 0.92–1.00) with at most ~10° of limb
+roll; moving the hand keeps the elbow behind the chord (`dot` −0.84…−0.93).
+
+**Do not rotate the shin or forearm.** With IK active the solver recomputes the
+bend, so a manual rotation contributes *no* bend — only the twist survives. That
+is exactly what produced the corkscrew you were seeing. Limb rotation is locked
+by default (**Lock Limb Rotation** in the panel), so a rotate does nothing at
+all. Turn that off only if you want to pose those bones in FK mode.
+
+**The bead controls are a fine-adjustment, not a main handle.** They rotate the
+bend *plane* — useful to nudge which way a knee or elbow points. They are
+travel-limited (3 cm at 1.7 m): dragging one further than that does nothing,
+because on a near-straight limb a big drag converts into pure twist (measured
+68–157° of roll before the limit, ≤10° after). They are hung off the limb, not
+the root, so moving the foot no longer rotates the plane underneath it.
+
 1. Select the armature, enter **Pose Mode**.
 2. Drag `CTRL_hand.*` / `CTRL_foot.*` to place hands and feet; the limbs follow.
 3. Move `CTRL_elbow.*` / `CTRL_knee.*` to change which way a joint bends.
@@ -157,6 +184,7 @@ panel and in `report["landmarks"]["warnings"]`.
 | stray vertices, crumbs, loose geometry | disconnected geometry is dropped (topology-based); a sparse tail of strays above the head or below the feet is clipped |
 | left and right disagree (janky limbs) | the trustworthy side is mirrored so the rig stays symmetric |
 | perfectly straight arms/legs | a ~2° pre-bend is added: a straight two-bone chain is an IK singularity and will not bend |
+| limbs twisting into a corkscrew | limb rotation is locked (a manual rotation under IK is pure twist), the pole is hung off the limb, and its travel is limited |
 | knees or elbows that bow the wrong way | the hinge direction is corrected to the anatomical side (knees forward, elbows back) and reported |
 | a foot that skews the leg axis | the ankle is placed from the shin above the foot, so foot geometry cannot drag the joint |
 | existing rig on the mesh | its vertex groups, armature modifier and orphaned armature are removed first (toggleable) |
@@ -191,7 +219,7 @@ rather than refusing.
 # pure geometry, no Blender needed (13 tests)
 python3 tests/run_tests.py
 
-# everything, including the Blender-side rig suite (37 tests)
+# everything, including the Blender-side rig suite (44 tests)
 /Applications/Blender.app/Contents/MacOS/Blender --background \
     --factory-startup --python tests/run_tests.py
 ```

@@ -173,6 +173,52 @@ which is invisible at exactly 180° (the common case, and what the reference
 asset needed) but wrong by twice the angle otherwise. Now tested at 90, 180, 270
 and −90 degrees.
 
+## 4d. The corkscrew, and why a "grab the knee" control cannot exist
+
+Reported: "the little diamond-shaped controllers just seem to rotate the shins
+and forearms, causing them to get all twisty... if I try to rotate the joints,
+the bones themselves start rotating around their long axis".
+
+Measured, with a roll metric validated against known twists (a 15/30/60° applied
+rotation reads back as exactly 15/30/60°):
+
+| action | result |
+| --- | --- |
+| rotate `CTRL_knee` (the pole) | 0.00 mm of joint movement, 0.1° of twist — **does nothing** |
+| rotate the shin 60° with IK on | **60° of corkscrew**, 0 cm of extra bend |
+| drag the pole 10 cm sideways | knee moves 0.3–2.4 cm, shin rolls **68–93°** |
+| drag the pole 8 cm forward | shin rolls **157°** |
+| move the foot up 30 cm | knee bends 31.7 cm, roll **+0.5°** |
+
+Three conclusions, each of which changed the design:
+
+1. **Rotating a limb bone under IK is pure twist.** The solver recomputes the
+   bend, so the rotation contributes nothing to it and only the roll survives —
+   the corkscrew, exactly. Fix: lock rotation on the IK chain bones. A real
+   interactive 60° rotate now yields **0.1°** of roll.
+2. **The pole has no lever on a near-straight limb.** With the leg straight
+   there is no joint offset for the plane to act on, so a pole drag converts
+   almost entirely into roll. Fix: limit the pole's travel to 3 cm (at 1.7 m).
+   It stays useful for fine bend-plane adjustment; the roll is capped under 10°.
+3. **A root-parented pole rotates the plane under the limb.** While the leg
+   swings, the pole holds its world position and the bones roll to follow it.
+   Fix: hang the pole off the limb (`thigh` / `upper_arm`), which drops the
+   worst roll from 89° to ~10°.
+
+**Why the pole cannot be re-parented before calibration:** calibration searches
+for the pole angle that preserves the rest pose. With the pole parented to the
+limb that search becomes a feedback loop (moving the chain moves the pole, which
+moves the plane, which moves the chain) and runs away to angles like −8594°.
+So the poles are created under the root, calibrated, and only then re-hung on
+the limb. Rest drift with that ordering: 0.38 mm.
+
+**And the honest limitation:** you cannot "grab the knee and pull it up". On a
+two-bone IK chain the joint's position is fully determined by the hip and the
+ankle; the only freedom is the bend *plane*. So the reliable way to bend a joint
+is to move the end effector — the foot or the hand — which is what the foot and
+hand controls do, and which measures cleanly (knee forward at `dot` 0.92–1.00,
+elbow behind at −0.84…−0.93).
+
 ## 5. The IK singularity nobody mentions (and the bug it caused)
 
 A perfectly straight two-bone chain has no preferred bend direction. Blender's
@@ -256,10 +302,12 @@ length-relative sizing would make the pole targets (short bones) invisible.
 
 ## 7. What "verified" means here
 
-- 37 Blender tests and 13 pure-geometry tests, all passing, including
+- 44 Blender tests and 13 pure-geometry tests, all passing, including
   regression tests that fail if the rig ever deforms the mesh at rest again, if
   a knee or elbow bends the wrong way under a straight pull, if the ankle is
-  dragged forward by the foot, or if alignment is wrong at any turn angle.
+  dragged forward by the foot, if alignment is wrong at any turn angle, if the
+  limb bones can be twisted into a corkscrew, or if the knee leaves the forward
+  direction when the foot moves.
 - The reference AI asset rigged end to end: 164,025 vertices, 22 deform bones,
   9 controls, IK error ≤ 0.03 mm, IK/FK switch releases the chain (8.7 cm hand,
   15.1 cm foot), spine rotation moves the mesh 0.43 m, rest-pose mesh drift

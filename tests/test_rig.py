@@ -895,3 +895,128 @@ def test_animation_diagnostic_detects_both_cases():
     assert good is True, "diagnostic rejected a valid animation"
     assert bad is False, "diagnostic accepted a single-frame 'animation'"
     return "passes a real animation, catches all-keys-on-one-frame"
+
+
+# ---------------------------------------------------------------------------
+# limb control behaviour: no corkscrew, predictable joints
+# ---------------------------------------------------------------------------
+
+def _bone_roll(arm, bone, rest_axes):
+    """Twist about a bone's own length axis, with the swing removed."""
+    ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    M = ev.pose.bones[bone].matrix.to_3x3()
+    X, Y, Z = M.col[0].copy(), M.col[1].copy(), M.col[2].copy()
+    X0, Y0, Z0 = rest_axes
+    swing = Y0.rotation_difference(Y)
+    X_un = swing.inverted() @ X
+    a = math.degrees(X0.angle(X_un))
+    return -a if X0.cross(X_un).dot(Y0) < 0 else a
+
+
+def _rest_axes(arm, bone):
+    ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    M = ev.pose.bones[bone].matrix.to_3x3()
+    return M.col[0].copy(), M.col[1].copy(), M.col[2].copy()
+
+
+def _bow(arm, root, mid, end_bone, fwd):
+    ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    h = ev.matrix_world @ ev.pose.bones[root].head
+    m = ev.matrix_world @ ev.pose.bones[mid].head
+    t = ev.matrix_world @ ev.pose.bones[end_bone].tail
+    ch = t - h
+    cn = ch / max(ch.length, 1e-9)
+    off = m - (h + cn * float((m - h).dot(cn)))
+    return off.normalized().dot(fwd), off.length
+
+
+def test_limb_bones_cannot_be_twisted_by_rotation():
+    """REGRESSION: rotating a limb in IK mode produced pure corkscrew.
+
+    With IK driving the chain, a manual rotation contributes nothing to the
+    bend (the solver recomputes it) and only the twist survives: a 60 degree
+    rotation of the shin gave 60 degrees of corkscrew and no knee bend.  The
+    chain bones now have rotation locked, so an interactive rotate is a no-op.
+    """
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    rest = {b: _rest_axes(arm, b) for b in ("shin.L", "forearm.L")}
+    for bone in ("shin.L", "forearm.L"):
+        pb = arm.pose.bones[bone]
+        assert tuple(pb.lock_rotation) == (True, True, True), \
+            f"{bone} rotation is not locked"
+    bpy.context.view_layer.objects.active = arm
+    for o in bpy.context.scene.objects:
+        o.select_set(o is arm)
+    bpy.ops.object.mode_set(mode="POSE")
+    for pb in arm.pose.bones:
+        pb.select = pb.name == "shin.L"
+    before = _bone_roll(arm, "shin.L", rest["shin.L"])
+    bpy.ops.transform.rotate(value=math.radians(60), orient_axis="Y",
+                             center_override=arm.pose.bones["shin.L"].head,
+                             orient_type="GLOBAL")
+    bpy.context.view_layer.update()
+    after = _bone_roll(arm, "shin.L", rest["shin.L"])
+    assert abs(after - before) < 5.0, \
+        f"a 60 deg rotate still twisted the shin by {after - before:.1f} deg"
+    return f"rotate blocked (roll {before:.1f} -> {after:.1f} deg)"
+
+
+def test_pole_travel_is_limited():
+    """Dragging the pole on a straight limb used to roll it up to 157 deg."""
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    for name in ("CTRL_knee.L", "CTRL_elbow.R"):
+        pb = arm.pose.bones[name]
+        assert any(c.type == "LIMIT_LOCATION" for c in pb.constraints), \
+            f"{name} has no travel limit"
+        assert tuple(pb.lock_rotation) == (True, True, True), \
+            f"{name} rotation is not locked"
+        assert pb.parent is not None and pb.parent.name in (
+            "thigh.L", "thigh.R", "upper_arm.L", "upper_arm.R"), \
+            f"{name} is parented to {pb.parent.name if pb.parent else None}, " \
+            "which lets the bend plane rotate under the limb"
+    return "poles limited, rotation-locked, hung off the limb"
+
+
+def test_knee_stays_forward_when_the_foot_moves():
+    """The headline behaviour: move the foot, the knee keeps pointing forward."""
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    fwd = Vector(arm["autorig_forward"]).normalized()
+    side = Vector((0, 0, 1)).cross(fwd).normalized()
+    rest_axes = _rest_axes(arm, "shin.L")
+    start = (arm.matrix_world @ arm.data.bones["CTRL_foot.L"].head_local).copy()
+    worst_roll = 0.0
+    for label, delta in (("forward", fwd * 0.18), ("sideways", side * 0.14),
+                         ("up", Vector((0, 0, 0.30)))):
+        _place_world(arm, "CTRL_foot.L", start + delta)
+        d, length = _bow(arm, "thigh.L", "shin.L", "shin.L", fwd)
+        roll = _bone_roll(arm, "shin.L", rest_axes)
+        worst_roll = max(worst_roll, abs(roll))
+        assert d > 0.75, f"knee swung away from forward when foot moved {label} (dot {d:+.2f})"
+        _place_world(arm, "CTRL_foot.L", start)
+    assert worst_roll < 25.0, f"shin rolled {worst_roll:.0f} deg"
+    return f"knee forward, worst roll {worst_roll:.0f} deg"
+
+
+def test_elbow_stays_backward_when_the_hand_moves():
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    fwd = Vector(arm["autorig_forward"]).normalized()
+    side = Vector((0, 0, 1)).cross(fwd).normalized()
+    start = (arm.matrix_world @ arm.data.bones["CTRL_hand.L"].head_local).copy()
+    for label, delta in (("forward", fwd * 0.20), ("sideways", side * 0.16)):
+        _place_world(arm, "CTRL_hand.L", start + delta)
+        d, _ = _bow(arm, "upper_arm.L", "forearm.L", "forearm.L", fwd)
+        assert d < -0.30, f"elbow bent the wrong way when hand moved {label} (dot {d:+.2f})"
+        _place_world(arm, "CTRL_hand.L", start)
+    return "elbow stays behind the chord"
