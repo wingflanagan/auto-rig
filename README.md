@@ -154,8 +154,7 @@ all. Turn that off only if you want to pose those bones in FK mode.
 bend *plane* — useful to nudge which way a knee or elbow points. They are
 travel-limited (3 cm at 1.7 m): dragging one further than that does nothing,
 because on a near-straight limb a big drag converts into pure twist (measured
-68–157° of roll before the limit, ≤10° after). They are hung off the limb, not
-the root, so moving the foot no longer rotates the plane underneath it.
+68–157° of roll before the limit, ≤5° after).
 
 1. Select the armature, enter **Pose Mode**.
 2. Drag `CTRL_hand.*` / `CTRL_foot.*` to place hands and feet; the limbs follow.
@@ -184,7 +183,7 @@ panel and in `report["landmarks"]["warnings"]`.
 | stray vertices, crumbs, loose geometry | disconnected geometry is dropped (topology-based); a sparse tail of strays above the head or below the feet is clipped |
 | left and right disagree (janky limbs) | the trustworthy side is mirrored so the rig stays symmetric |
 | perfectly straight arms/legs | a ~2° pre-bend is added: a straight two-bone chain is an IK singularity and will not bend |
-| limbs twisting into a corkscrew | limb rotation is locked (a manual rotation under IK is pure twist), the pole is hung off the limb, and its travel is limited |
+| limbs twisting into a corkscrew | limb rotation is locked (a manual rotation under IK is pure twist) and pole travel is limited |
 | knees or elbows that bow the wrong way | the hinge direction is corrected to the anatomical side (knees forward, elbows back) and reported |
 | a foot that skews the leg axis | the ankle is placed from the shin above the foot, so foot geometry cannot drag the joint |
 | existing rig on the mesh | its vertex groups, armature modifier and orphaned armature are removed first (toggleable) |

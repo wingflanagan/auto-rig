@@ -976,11 +976,12 @@ def test_pole_travel_is_limited():
             f"{name} has no travel limit"
         assert tuple(pb.lock_rotation) == (True, True, True), \
             f"{name} rotation is not locked"
-        assert pb.parent is not None and pb.parent.name in (
-            "thigh.L", "thigh.R", "upper_arm.L", "upper_arm.R"), \
-            f"{name} is parented to {pb.parent.name if pb.parent else None}, " \
-            "which lets the bend plane rotate under the limb"
-    return "poles limited, rotation-locked, hung off the limb"
+        # must NOT hang off a bone in the solved chain: that is a dependency cycle
+        chain = {"thigh.L", "thigh.R", "shin.L", "shin.R",
+                 "upper_arm.L", "upper_arm.R", "forearm.L", "forearm.R"}
+        assert pb.parent is None or pb.parent.name not in chain, \
+            f"{name} is parented to {pb.parent.name}, which is in the IK chain"
+    return "poles travel-limited, rotation-locked, outside the chain"
 
 
 def test_knee_stays_forward_when_the_foot_moves():
@@ -1020,3 +1021,37 @@ def test_elbow_stays_backward_when_the_hand_moves():
         assert d < -0.30, f"elbow bent the wrong way when hand moved {label} (dot {d:+.2f})"
         _place_world(arm, "CTRL_hand.L", start)
     return "elbow stays behind the chord"
+
+
+def test_rig_creates_no_dependency_cycle():
+    """REGRESSION: hanging the pole off the solved limb created a dependency cycle.
+
+    Parenting an IK pole target to a bone inside the chain being solved makes the
+    solver depend on its own output.  Blender reports "Dependency cycle detected"
+    and the result is unstable (it crashed on the real asset).  The pole must
+    hang off something outside the chain.
+    """
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    chain_bones = {"thigh.L", "thigh.R", "shin.L", "shin.R",
+                   "upper_arm.L", "upper_arm.R", "forearm.L", "forearm.R"}
+    for poles in (("CTRL_knee.L", "CTRL_knee.R"),
+                  ("CTRL_elbow.L", "CTRL_elbow.R")):
+        for pole in poles:
+            parent = arm.data.bones[pole].parent
+            assert parent is None or parent.name not in chain_bones, \
+                f"{pole} is parented to {parent.name}, which is in the IK chain"
+    # evaluating the pose must not emit a cycle warning; the practical proxy is
+    # that the rest pose still holds after a full depsgraph evaluation
+    bpy.context.view_layer.update()
+    ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    worst = 0.0
+    for pb in ev.pose.bones:
+        if not pb.bone.use_deform:
+            continue
+        rot = np.array(pb.matrix_channel)[:3, :3]
+        worst = max(worst, math.degrees(math.acos(np.clip((rot.trace() - 1) / 2, -1, 1))))
+    assert worst < 2.0, f"rest pose drifted {worst:.1f} deg — cycle or bad calibration"
+    return f"no pole inside the chain, rest holds to {worst:.2f} deg"

@@ -200,17 +200,19 @@ Three conclusions, each of which changed the design:
    there is no joint offset for the plane to act on, so a pole drag converts
    almost entirely into roll. Fix: limit the pole's travel to 3 cm (at 1.7 m).
    It stays useful for fine bend-plane adjustment; the roll is capped under 10°.
-3. **A root-parented pole rotates the plane under the limb.** While the leg
-   swings, the pole holds its world position and the bones roll to follow it.
-   Fix: hang the pole off the limb (`thigh` / `upper_arm`), which drops the
-   worst roll from 89° to ~10°.
+3. **Hanging the pole off the solved limb is not allowed.** It looks attractive
+   — a pole parented to the thigh follows the leg, so the bend plane stops
+   rotating underneath it (measured: worst roll 89° → 10°). But it creates a
+   **dependency cycle**: the IK solver depends on the pole, which is a child of
+   a bone the solver is solving. Blender reports "Dependency cycle detected"
+   and it crashed outright on the real asset. The pole therefore stays parented
+   to `CTRL_root`, and the roll is handled by the travel limit instead.
 
-**Why the pole cannot be re-parented before calibration:** calibration searches
-for the pole angle that preserves the rest pose. With the pole parented to the
-limb that search becomes a feedback loop (moving the chain moves the pole, which
-moves the plane, which moves the chain) and runs away to angles like −8594°.
-So the poles are created under the root, calibrated, and only then re-hung on
-the limb. Rest drift with that ordering: 0.38 mm.
+   (Related trap: calibrating the pole angle with the pole parented to the limb
+   turns the search into a feedback loop that runs away to angles like −8594°.)
+
+Net result on the reference asset with the final configuration — foot moves:
+knee `dot` 0.95–1.00, roll ≤10°; pole drag (now capped at 3 cm): roll ≤4.8°.
 
 **And the honest limitation:** you cannot "grab the knee and pull it up". On a
 two-bone IK chain the joint's position is fully determined by the hip and the

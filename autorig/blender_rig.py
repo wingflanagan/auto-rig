@@ -693,41 +693,6 @@ def _calibrate_pole(arm, spec, height, facing, is_leg, verbose=False, step=5):
     return math.radians(best["angle"])
 
 
-def reparent_poles_to_limbs(arm):
-    """Re-parent each pole control onto its own limb, keeping its world position.
-
-    This has to happen AFTER the pole-angle calibration.  Calibration searches
-    for the angle that preserves the rest pose, and with the pole parented to
-    the limb that search becomes a feedback loop (moving the chain moves the
-    pole, which moves the plane, which moves the chain) and runs away to angles
-    like -8594 degrees.  Parented to the root the search is well behaved; once
-    the angle is known the pole is re-hung on the limb, where it belongs.
-
-    Why on the limb at all: a root-parented pole holds its world position while
-    the leg swings, so the bend plane rotates under the limb and the bones must
-    roll to follow.  Parented to the limb the plane is fixed relative to it, and
-    moving the foot no longer rolls the leg (measured 89 deg -> 10 deg).
-    """
-    bpy.context.view_layer.objects.active = arm
-    for ob in bpy.context.scene.objects:
-        ob.select_set(ob is arm)
-    bpy.ops.object.mode_set(mode="EDIT")
-    parents = {}
-    for group in (LIMBS, LEGS):
-        for spec in group.values():
-            parents[spec["pole"]] = spec["upper"]
-    for pole, parent in parents.items():
-        eb = arm.data.edit_bones.get(pole)
-        if eb is None or parent not in arm.data.edit_bones:
-            continue
-        head, tail = eb.head.copy(), eb.tail.copy()
-        eb.parent = arm.data.edit_bones[parent]
-        eb.use_connect = False
-        eb.head, eb.tail = head, tail      # keep the world placement
-    bpy.ops.object.mode_set(mode="OBJECT")
-    bpy.context.view_layer.update()
-
-
 def harden_limb_controls(arm, height, lock_limb_rotation=True,
                          pole_travel=0.03):
     """Make the limb controls predictable instead of twitchy.
@@ -1183,7 +1148,6 @@ def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
     report["ik_poles_deg"] = poles
 
     # grab-friendly gizmos instead of bare bones
-    reparent_poles_to_limbs(arm)
     report["locked_rotation"] = harden_limb_controls(
         arm, height, lock_limb_rotation=lock_limb_rotation,
         pole_travel=pole_travel)
