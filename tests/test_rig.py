@@ -117,6 +117,15 @@ def join(objs, name="Body"):
     return body
 
 
+def _per_side(value, side):
+    """A scalar for both sides, or a dict/2-tuple keyed by side."""
+    if isinstance(value, dict):
+        return float(value[side])
+    if isinstance(value, (tuple, list)):
+        return float(value[0] if side == "L" else value[1])
+    return float(value)
+
+
 def make_humanoid_object(height=H, name="Body", drop_arm=False,
                          knee_bow=0.0, knee_bend=0.0):
     """A primitive-built T-pose humanoid in Blender coords, plus true joints.
@@ -166,8 +175,8 @@ def make_humanoid_object(height=H, name="Body", drop_arm=False,
 
     for side, sg in (("L", 1.0), ("R", -1.0)):
         hx = sg * P["hip_x"]
-        kx = hx + sg * knee_bow          # lateral bow, like a real knee
-        kz = knee_bend                   # forward bend of the knee
+        kx = hx + sg * _per_side(knee_bow, side)   # lateral bow
+        kz = _per_side(knee_bend, side)            # forward bend of the knee
         gt[f"hip.{side}"] = (hx, P["hip_y"], 0)
         gt[f"knee.{side}"] = (kx, P["knee_y"], kz)
         gt[f"ankle.{side}"] = (hx, P["ankle_y"], 0)
@@ -328,6 +337,201 @@ def test_elbows_bend_back_and_knees_bend_forward():
     return "straight pull: elbows back, knees forward at 25/45/65%"
 
 
+def test_stepping_up_a_curb_keeps_the_knee_in_line():
+    """REGRESSION: a bowed knee sent the IK out sideways on a stair step.
+
+    Reported: "when I pull a character's foot out and up to create a footstep
+    going up a stair, or stepping from the road onto a curb, the knee twists
+    outward like a bowleg.  Nothing I can do can make it straight... and it can
+    make the shin twist around itself like a corkscrew."
+
+    Cause: the knee sat ~2 cm laterally off the hip->ankle chord, which tilted
+    the rest bend plane.  The pole has to sit in that tilted plane to keep the
+    rest pose exact, so every bend swung the knee sideways -- measured 23 cm of
+    lateral knee travel and 44 deg of thigh roll on the near-maximum step, with
+    the pole bead unable to correct it and ready to add roll instead.
+
+    The fixture bows its knees by 3 cm, like a real pelvis (hips wider than
+    ankles) and like the reference asset.
+    """
+    from autorig.blender_rig import LEGS, _set_world
+
+    body, _ = make_humanoid_object(knee_bow=0.03)
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    spec = LEGS["L"]
+    axes = {b: _rest_axes(arm, b) for b in ("thigh.L", "shin.L")}
+
+    # the pole must sit in the sagittal plane, not 20-70% of the way sideways
+    pole_dir = (arm.data.bones[spec["pole"]].head_local
+                - arm.data.bones["shin.L"].head_local).normalized()
+    assert abs(pole_dir.x) < 0.1, (
+        f"pole is {abs(pole_dir.x):.0%} sideways: the bend plane is tilted")
+
+    rest = arm.matrix_world @ arm.pose.bones[spec["target"]].head
+    worst = []
+    for label, delta in (("curb", Vector((0, -0.18, 0.18))),
+                         ("stair", Vector((0, -0.30, 0.25))),
+                         ("lift", Vector((0, 0.0, 0.25)))):
+        _set_world(arm, spec["target"], rest + delta)
+        bpy.context.view_layer.update()
+        e = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        hip = e.pose.bones["thigh.L"].head
+        knee = e.pose.bones["shin.L"].head
+        ankle = e.pose.bones["shin.L"].tail
+        ch = ankle - hip
+        cn = ch / ch.length
+        off = knee - (hip + cn * float((knee - hip).dot(cn)))
+        shin_roll = _bone_roll(arm, "shin.L", axes["shin.L"])
+        thigh_roll = _bone_roll(arm, "thigh.L", axes["thigh.L"])
+        assert abs(off.x) < 0.035, (
+            f"{label}: knee is {off.x * 100:+.1f} cm sideways off the leg line")
+        assert abs(shin_roll) < 12 and abs(thigh_roll) < 15, (
+            f"{label}: leg rolls {shin_roll:+.0f}/{thigh_roll:+.0f} deg")
+        assert off.y < -0.10, f"{label}: knee is not bending forward"
+        worst.append(f"{label} {off.x * 100:+.1f}cm")
+
+    # ... and the bead can still nudge the plane without cork-screwing
+    _set_world(arm, spec["target"], rest + Vector((0, -0.30, 0.25)))
+    bpy.context.view_layer.update()
+    bead = arm.pose.bones[spec["pole"]]
+    base = bead.location.copy()
+    bead.location = Vector((base.x + 0.03, base.y, base.z))
+    bpy.context.view_layer.update()
+    roll_dragged = _bone_roll(arm, "shin.L", axes["shin.L"])
+    assert abs(roll_dragged) < 20, f"bead drag rolled the shin {roll_dragged:+.0f} deg"
+    bead.location = base
+    bpy.context.view_layer.update()
+
+    _set_world(arm, spec["target"], rest)
+    bpy.context.view_layer.update()
+    return "3 cm bowed knee: " + ", ".join(worst)
+
+
+def test_rerig_does_not_turn_the_character_around():
+    """REGRESSION: re-rigging an aligned character rotated it 180 degrees.
+
+    ``align_to_blender`` stores the alignment as a rotation on the armature
+    object and lets the mesh follow as its child, so the mesh's own data stays
+    unrotated.  Re-rigging removed that armature and Blender cleared the
+    parenting, which snapped the whole character around by the stored angle --
+    measured on the reference asset as a 180.00 degree turn with 0.00 mm of
+    residual.  An animator re-rigging to pick up a fix then sees the character
+    facing the wrong way, with every later step built on that.
+    """
+    import numpy as np
+    from mathutils import Matrix
+
+    body, _ = make_humanoid_object()
+    rig(body)
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    # stand in for an alignment: rotate the armature object, as align_to_blender
+    # does, and let the parented mesh follow it
+    pivot = arm.matrix_world @ arm.data.bones["CTRL_root"].head_local
+    arm.matrix_world = (Matrix.Translation(Vector(pivot))
+                        @ Matrix.Rotation(math.radians(90), 4, "Z")
+                        @ Matrix.Translation(Vector(-pivot))
+                        @ arm.matrix_world)
+    bpy.context.view_layer.update()
+
+    def sample():
+        me = body.data
+        n = len(me.vertices)
+        co = np.empty(n * 3)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+        M = np.array(body.matrix_world)
+        return co @ M[:3, :3].T + M[:3, 3]
+
+    before = sample()
+    assert np.allclose(before, sample(), atol=1e-9)
+
+    import autorig
+    autorig.rig([body], verbose=False)
+    after = sample()
+    drift = np.linalg.norm(after - before, axis=1)
+    assert drift.max() < 0.005, (
+        f"re-rigging moved the mesh up to {drift.max() * 100:.1f} cm — the "
+        f"character was turned around")
+
+    # and the new rig must agree with where the mesh now faces
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    fwd = Vector(arm["autorig_forward"]).normalized()
+    from autorig.blender_rig import LEGS, _set_world
+    for side in ("L", "R"):
+        spec = LEGS[side]
+        rest = arm.matrix_world @ arm.pose.bones[spec["target"]].head
+        _set_world(arm, spec["target"], rest + Vector((0, 0, 0.25)))
+        bpy.context.view_layer.update()
+        e = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        hip = e.matrix_world @ e.pose.bones[spec["upper"]].head
+        knee = e.matrix_world @ e.pose.bones[spec["ik_bone"]].head
+        ankle = e.matrix_world @ e.pose.bones[spec["ik_bone"]].tail
+        ch = ankle - hip
+        cn = ch / ch.length
+        off = knee - (hip + cn * float((knee - hip).dot(cn)))
+        d = off.normalized().dot(fwd)
+        assert d > 0.8, f"{side} knee folds the wrong way after re-rigging (dot {d:+.2f})"
+        _set_world(arm, spec["target"], rest)
+        bpy.context.view_layer.update()
+    return f"re-rig drift {drift.max() * 1000:.2f} mm, character kept its facing"
+
+
+def test_nothing_selected_rigs_the_body_not_the_props():
+    """REGRESSION: a stray prop in the scene corrupted the leg landmarks.
+
+    "Rig every mesh when nothing is selected" fed a 2 m icosphere that was in
+    the reference scene into the landmark solve as if it were part of the body.
+    The result was lopsided: one knee's landmark was dragged 11.9 cm and that
+    leg then folded sideways (dot(facing) 0.12) while the other was correct --
+    which reads as "his left leg bends the wrong way".  The main mesh is now
+    chosen by vertex count, as the command line already did.
+    """
+    body, _ = make_humanoid_object()
+    bpy.ops.mesh.primitive_ico_sphere_add(radius=1.0, location=(0, 0, 0))
+    prop = bpy.context.object
+    prop.name = "Icosphere"
+    assert len(prop.data.vertices) < len(body.data.vertices)
+
+    widget = bpy.data.meshes.new("WGT-foot")
+    widget.from_pydata([(0, 0, 0), (0.1, 0, 0), (0, 0.1, 0)], [], [(0, 1, 2)])
+    wobj = bpy.data.objects.new("WGT-foot", widget)
+    bpy.context.scene.collection.objects.link(wobj)
+
+    for ob in bpy.context.scene.objects:
+        ob.select_set(False)
+    bpy.context.view_layer.objects.active = None
+
+    import autorig
+    rep = autorig.rig_selected(verbose=False)
+    assert rep["objects"] == [body.name], rep["objects"]
+    assert "skipped_objects" in rep, "props were dropped silently"
+    joined = " ".join(rep["skipped_objects"])
+    assert prop.name in joined and "WGT-foot" in joined, rep["skipped_objects"]
+
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    from autorig.blender_rig import LEGS, _set_world
+    fwd = Vector(arm["autorig_forward"]).normalized()
+    for side in ("L", "R"):
+        spec = LEGS[side]
+        rest = arm.matrix_world @ arm.pose.bones[spec["target"]].head
+        _set_world(arm, spec["target"], rest + Vector((0, 0, 0.25)))
+        bpy.context.view_layer.update()
+        e = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        hip = e.matrix_world @ e.pose.bones[spec["upper"]].head
+        knee = e.matrix_world @ e.pose.bones[spec["ik_bone"]].head
+        ankle = e.matrix_world @ e.pose.bones[spec["ik_bone"]].tail
+        ch = ankle - hip
+        cn = ch / ch.length
+        off = knee - (hip + cn * float((knee - hip).dot(cn)))
+        d = off.normalized().dot(fwd)
+        assert d > 0.8, f"{side} knee folds the wrong way with props present (dot {d:+.2f})"
+        _set_world(arm, spec["target"], rest)
+        bpy.context.view_layer.update()
+    return f"rigged {rep['objects']}, skipped {len(rep['skipped_objects'])} props, both knees forward"
+
+
 def test_rest_pose_hinges_point_the_right_way():
     """The joint bow itself must be anatomically correct, before any posing.
 
@@ -480,13 +684,31 @@ def test_operator_rigs_from_the_panel():
         rep = _ui._report(bpy.context)
         assert rep, "the operator stored no report for the panel"
         assert rep.get("ok"), rep.get("validation", {}).get("problems")
-        # the panel's IK/FK buttons switch the limb
+        # the panel's IK/FK buttons switch the limb — through the snapping
+        # operator, so pressing one must not move the character either
+        arm = bpy.context.scene.objects["TestRig"]
+        from autorig import blender_rig as _br
+        _br._set_world(arm, "CTRL_hand.L",
+                       arm.matrix_world @ arm.pose.bones["CTRL_hand.L"].head
+                       + Vector((0.04, 0.10, -0.12)))
+        bpy.context.view_layer.update()
+
+        def verts():
+            dg = bpy.context.evaluated_depsgraph_get()
+            dg.update()
+            ev = body.evaluated_get(dg)
+            return np.array([v.co[:] for v in ev.data.vertices])
+
+        before = verts()
         res = bpy.ops.autorig.ik_fk(limb="CTRL_hand.L", value=0.0)
         assert res == {"FINISHED"}, res
-        assert bpy.context.scene.objects["TestRig"].pose.bones["CTRL_hand.L"]["ik_fk"] == 0.0
+        assert arm.pose.bones["CTRL_hand.L"]["ik_fk"] == 0.0
+        after = verts()
+        moved = float(np.abs(after - before).max()) * 1000.0
+        assert moved < 1.0, f"the IK/FK button moved the mesh {moved:.2f} mm"
     finally:
         autorig.unregister()
-    return "operator + IK/FK button work"
+    return "operator + IK/FK button work, button moves the mesh " f"{moved:.3f} mm"
 
 
 def test_junk_vertices_with_topology_are_ignored():
@@ -932,40 +1154,158 @@ def _bow(arm, root, mid, end_bone, fwd):
     return off.normalized().dot(fwd), off.length
 
 
-def test_limb_bones_cannot_be_twisted_by_rotation():
-    """REGRESSION: rotating a limb in IK mode produced pure corkscrew.
+def test_limb_rotation_is_free_for_fk_and_lockable_for_ik():
+    """REGRESSION: rotating a limb under IK produced pure corkscrew.
 
-    With IK driving the chain, a manual rotation contributes nothing to the
-    bend (the solver recomputes it) and only the twist survives: a 60 degree
+    With IK driving the chain a manual rotation contributes nothing to the bend
+    (the solver recomputes it) and only the twist survives — a 60 degree
     rotation of the shin gave 60 degrees of corkscrew and no knee bend.  The
-    chain bones now have rotation locked, so an interactive rotate is a no-op.
+    lock still exists for animation that is IK-only.
+
+    It must NOT be on by default any more.  The same bones are what you rotate
+    when the limb is in FK, and the IK/FK switch is supposed to hand the limb
+    over between the two systems; locking them made "switch to FK and pose it"
+    impossible.
     """
     body, _ = make_humanoid_object()
     rep = rig(body)
     assert rep["ok"], (rep.get("validation") or {}).get("problems")
     arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
-    rest = {b: _rest_axes(arm, b) for b in ("shin.L", "forearm.L")}
-    for bone in ("shin.L", "forearm.L"):
+    for bone in ("shin.L", "forearm.L", "thigh.L", "upper_arm.L"):
         pb = arm.pose.bones[bone]
-        assert tuple(pb.lock_rotation) == (True, True, True), \
-            f"{bone} rotation is not locked"
-    bpy.context.view_layer.objects.active = arm
-    for o in bpy.context.scene.objects:
-        o.select_set(o is arm)
-    bpy.ops.object.mode_set(mode="POSE")
+        assert tuple(pb.lock_rotation) == (False, False, False), \
+            f"{bone} rotation is locked, so FK posing is impossible"
+
+    # the lock, when asked for, still stops the corkscrew
+    body2, _ = make_humanoid_object()
+    rep2 = rig(body2, lock_limb_rotation=True)
+    assert rep2["ok"], (rep2.get("validation") or {}).get("problems")
+    arm2 = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    locked = [b for b in ("shin.L", "forearm.L")
+              if tuple(arm2.pose.bones[b].lock_rotation) == (True, True, True)]
+    assert len(locked) == 2, locked
+    return "free by default, lockable on request"
+
+
+def test_ik_fk_switch_does_not_move_the_mesh():
+    """THE REQUIREMENT: flipping FK <-> IK must not change the pose.
+
+    Measured on the deformed mesh, not on the bones, and in both directions,
+    because that is what an animator sees.  A built-in check reports the same
+    numbers, so this test is also a check that the check works.
+    """
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    snap = rep["validation"]["numbers"]["ik_fk_snap"]
+    assert isinstance(snap, dict), snap
+    worst = max(max(v["fk_to_ik_mm"], v["ik_to_fk_mm"]) for v in snap.values())
+    assert worst < 1.0, f"switching moves the mesh by {worst:.2f} mm: {snap}"
+    joints = max(v["joint_mm"] for v in snap.values())
+    assert joints < 1.0, f"the bend joint moves {joints:.2f} mm on a switch"
+    return f"worst {worst:.3f} mm over 4 limbs x 2 directions"
+
+
+def test_snap_holds_an_arbitrary_fk_pose():
+    """The switch has to preserve whatever pose the animator built, not just
+    the happy path the validation uses."""
+    import math as _m
+    from mathutils import Matrix as _M, Vector as _V
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+    from autorig import blender_rig as br
+    fwd = _V(arm["autorig_forward"]).normalized()
+    side = _V((0, 0, 1)).cross(fwd).normalized()
+
+    def update():
+        arm.update_tag()
+        bpy.context.view_layer.update()
+
+    def rotate(bone, axis, deg):
+        pb = arm.pose.bones[bone]
+        m = pb.matrix.copy()
+        head = m.translation.copy()
+        m = _M.Rotation(_m.radians(deg), 4, axis) @ m
+        m.translation = head
+        pb.matrix = m
+        update()
+
+    dg = bpy.context.evaluated_depsgraph_get()
+    def points():
+        dg.update()
+        ev = body.evaluated_get(dg)
+        me = ev.to_mesh()
+        out = np.array([v.co[:] for v in me.vertices])
+        ev.to_mesh_clear()
+        return out
+
+    worst = 0.0
+    for target, upper, lower in (("CTRL_hand.L", "upper_arm.L", "forearm.L"),
+                                 ("CTRL_foot.R", "thigh.R", "shin.R")):
+        for pb in arm.pose.bones:
+            pb.matrix_basis = _M()
+        update()
+        arm.pose.bones[target]["ik_fk"] = 0.0
+        update()
+        rotate(upper, side, -38.0)
+        rotate(upper, fwd, 22.0)
+        rotate(lower, side, 44.0)
+        before = points()
+        br.snap_ikfk(arm, target, to_ik=True)
+        mid = points()
+        br.snap_ikfk(arm, target, to_ik=False)
+        back = points()
+        worst = max(worst,
+                    float(np.abs(mid - before).max()) * 1000.0,
+                    float(np.abs(back - before).max()) * 1000.0)
     for pb in arm.pose.bones:
-        pb.select = pb.name == "shin.L"
-    before = _bone_roll(arm, "shin.L", rest["shin.L"])
-    bpy.ops.transform.rotate(value=math.radians(60), orient_axis="Y",
-                             center_override=arm.pose.bones["shin.L"].head,
-                             orient_type="GLOBAL")
-    bpy.context.view_layer.update()
-    after = _bone_roll(arm, "shin.L", rest["shin.L"])
-    assert abs(after - before) < 5.0, \
-        f"a 60 deg rotate still twisted the shin by {after - before:.1f} deg"
-    return f"rotate blocked (roll {before:.1f} -> {after:.1f} deg)"
+        pb.matrix_basis = _M()
+    update()
+    assert worst < 1.0, f"a posed limb moved {worst:.2f} mm across the switch"
+    return f"arbitrary FK pose held to {worst:.3f} mm both ways"
 
 
+def test_weights_do_not_drag_the_ribcage_with_the_arm():
+    """REGRESSION: the armpit tore when the arm went down.
+
+    The old weighting measured plain distance to the bone segment, so the
+    shoulder joint — the end of the arm bone — was as close to the side of the
+    ribcage as the spine was, and roughly half of the chest around the shoulder
+    was driven by the arm.  Dropping the arm then stretched 2 mm edges to 40 mm.
+
+    Two things are asserted: the arm must not own much of the ribcage, and
+    rotating the arm in FK must not tear the mesh.
+    """
+    import math as _m
+    from mathutils import Matrix as _M, Vector as _V
+    body, _ = make_humanoid_object()
+    rep = rig(body)
+    assert rep["ok"], (rep.get("validation") or {}).get("problems")
+    arm = next(o for o in bpy.context.scene.objects if o.type == "ARMATURE")
+
+    gi = {g.index: g.name for g in body.vertex_groups}
+    co = np.array([v.co[:] for v in body.data.vertices])
+    W = np.zeros((len(co), len(body.vertex_groups)))
+    for v in body.data.vertices:
+        for g in v.groups:
+            W[v.index, g.group] = g.weight
+    names = [None] * len(body.vertex_groups)
+    for idx, name in gi.items():
+        names[idx] = name
+
+    sh = arm.matrix_world @ arm.pose.bones["upper_arm.L"].head
+    d = np.linalg.norm(co - np.array(sh), axis=1)
+    # the ribcage: within 14 cm of the shoulder but *below* it, i.e. under the
+    # armpit rather than the shoulder cap itself
+    below = (co[:, 2] < float(sh.z) - 0.03) & (d < 0.14 * (H / 1.7))
+    arm_cols = [i for i, n in enumerate(names) if n and "arm" in n]
+    share = W[below][:, arm_cols].sum(axis=1)
+    assert below.sum() > 20, int(below.sum())
+    assert float(np.median(share)) < 0.25, (
+        f"the arm owns {np.median(share):.2f} of the ribcage under the armpit")
+    return f"arm holds {np.median(share):.2f} of the ribcage (was ~0.5)"
 def test_pole_travel_is_limited():
     """Dragging the pole on a straight limb used to roll it up to 157 deg."""
     body, _ = make_humanoid_object()

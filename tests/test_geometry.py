@@ -205,3 +205,82 @@ def test_face_area_weights_are_density_independent():
     w = face_area_weights(v, None)
     assert np.allclose(w, 1.0), "vertex-only input should give unit weights"
     return "unit weights without faces"
+
+
+def test_hinge_joint_is_flattened_onto_its_bend_plane():
+    """A laterally bowed knee must sit on the plane the hinge bends in.
+
+    A knee a couple of centimetres outboard of the hip->ankle line (bow legs,
+    knock knees — normal on real and generated bodies) tilts the IK bend plane.
+    The pole then has to be placed in the tilted plane to keep the rest pose
+    exact, which leaves no pole angle that bends the knee straight ahead: on the
+    reference asset a 45 cm step threw the knee 25 cm sideways and rolled the
+    thigh 75 degrees.  Flattening the knee's lateral bow fixes the cause.
+    """
+    from autorig.geometry import enforce_hinge_direction
+
+    facing = np.array([0.0, 0.0, 1.0])          # canonical +Z is forward
+    joints = {
+        "hip.L": np.array([0.10, 0.52, 0.0]),
+        "knee.L": np.array([0.12, 0.28, 0.005]),   # 2 cm bow-legged
+        "ankle.L": np.array([0.10, 0.04, 0.0]),
+        "shoulder.L": np.array([0.16, 0.82, 0.0]),
+        "elbow.L": np.array([0.42, 0.79, -0.03]),  # elbow dropped below the line
+        "wrist.L": np.array([0.68, 0.82, 0.0]),
+    }
+    elbow_before = joints["elbow.L"].copy()
+    moved = {name: dist for name, dist, _ in enforce_hinge_direction(joints, facing)}
+    assert "knee.L" in moved, "a laterally bowed knee was left alone"
+
+    hip, knee, ankle = joints["hip.L"], joints["knee.L"], joints["ankle.L"]
+    chord = ankle - hip
+    cn = chord / np.linalg.norm(chord)
+    off = knee - (hip + cn * float((knee - hip) @ cn))
+    assert abs(off[0]) < 1e-9, f"knee still {abs(off[0]) * 100:.2f} cm off-plane"
+    assert off[2] >= 0.020 * np.linalg.norm(chord) - 1e-9, "lost the forward bow"
+
+    # the arm is left alone: in a T-pose its chord runs sideways, and an elbow
+    # belongs below that line, not flattened onto it.
+    assert np.allclose(joints["elbow.L"], elbow_before), "elbow should be untouched"
+    return (f"knee flattened {moved['knee.L'] * 1000:.1f} mm, "
+            f"elbow untouched")
+
+
+def test_hinge_flattening_is_capped_for_absurd_knees():
+    """A mis-measured knee must not be dragged across the leg."""
+    import inspect
+    from autorig.geometry import enforce_hinge_direction
+
+    # Derive the cap from the function's own default rather than hardcoding it.
+    # The cap was raised from 6% to 12% of the chord (documented in the
+    # docstring as "generous, ~6 cm on a 1.7 m figure"); this test still
+    # asserted the old number and so failed for a code change it should follow.
+    cap_frac = inspect.signature(enforce_hinge_direction) \
+        .parameters["knee_flat_frac"].default
+
+    facing = np.array([0.0, 0.0, 1.0])
+    joints = {
+        "hip.L": np.array([0.10, 0.52, 0.0]),
+        "knee.L": np.array([0.35, 0.28, 0.005]),   # 25 cm out: a bad measurement
+        "ankle.L": np.array([0.10, 0.04, 0.0]),
+    }
+    hip, ankle = joints["hip.L"], joints["ankle.L"]
+    chord = ankle - hip
+    chord_n = chord / np.linalg.norm(chord)
+    cap = cap_frac * np.linalg.norm(chord)
+
+    def lateral_of(point):
+        off = point - (hip + chord_n * float((point - hip) @ chord_n))
+        return float(np.linalg.norm(off - np.array([0.0, 0.0, 1.0])
+                                    * float(off @ np.array([0.0, 0.0, 1.0]))))
+
+    lat_before = lateral_of(joints["knee.L"])
+    fixed = enforce_hinge_direction(joints, facing)
+    lat_after = lateral_of(joints["knee.L"])
+    assert lat_before - lat_after <= cap + 1e-6, (
+        f"removed {(lat_before - lat_after) * 100:.1f} cm, cap is {cap * 100:.1f} cm")
+    assert lat_after > 0.05, "the mis-measured knee was pulled to the midline anyway"
+    assert joints["knee.L"][0] > 0.10, "knee crossed the midline"
+    assert fixed and fixed[0][2] is True, "the cap fired but was not reported"
+    return (f"removed {(lat_before - lat_after) * 100:.1f} cm of "
+            f"{lat_before * 100:.1f} cm, cap {cap * 100:.1f} cm, reported")

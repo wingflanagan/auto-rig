@@ -7,7 +7,7 @@ agent that can execute Python inside Blender — including the Blender MCP's
 ## One-call recipe
 
 With the add-on installed (`./autorig_cli.py --install-addon`), this single call
-rigs the selected mesh (or every mesh in the scene if nothing is selected) and
+rigs the selected meshes (or the largest mesh, if nothing is selected) and
 prints a report:
 
 ```python

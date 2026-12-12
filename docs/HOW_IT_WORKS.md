@@ -106,21 +106,62 @@ ARMATURE_AUTO result: {'FINISHED'}   # "finished" while most bones got nothing
 ```
 
 It needs a clean surface to diffuse over, and it returns partial weights silently
-— the worst kind of failure, because the rig *looks* bound. So weights are
-computed directly:
+— the worst kind of failure, because the rig *looks* bound. So weights are built
+directly, as a rigger's bone envelopes would be:
 
-- distance to each bone **segment** (a capsule, not a point),
-- a bone may only influence a vertex within **one skeleton hop** of that
-  vertex's nearest bone — this is what stops the left thigh pulling the right,
-  and it is a graph property, not a geometric guess,
-- inverse-distance⁴ falloff, top four influences, normalised,
-- six Laplacian passes over the mesh edges to remove hard seams.
+- **each bone gets a radius from the mesh itself**: the 40th percentile of the
+  distances of the vertices nearest to it. On the reference asset that lands at
+  0.11-0.14 m for the spine, 0.06 for an upper arm, 0.043 for a forearm, 0.024
+  for a hand — the limb thicknesses a rigger would have painted. One global
+  falloff scale cannot serve a torso and a finger at the same time;
+- **distance is charged extra along the bone axis past its ends.** Without this,
+  a bone is a *point* beyond its tail, and the shoulder joint sprays upper-arm
+  influence straight down into the ribcage. That is the armpit bug in one
+  sentence;
+- **the falloff is absolute, not relative**: a Gaussian on how far a vertex lies
+  outside each bone's shell. A bone 20 cm away lands at zero instead of being
+  rescaled back into contention by normalisation. This is the part that lets a
+  ribcage vertex belong to the spine rather than to the arm bone whose shoulder
+  joint happens to be equally close;
+- **skeleton topology is an attenuation, not a gate.** The old gate allowed a
+  bone only if it was within one hop of the vertex's *single nearest* bone —
+  a step function. Two vertices either side of a bone's Voronoi boundary then
+  had nearly disjoint candidate sets, and disagreed about their weights by 0.4
+  across a 1.5 mm edge. Now the hop distance is blended across the neighbouring
+  bones' shares, so it is continuous in position and still stops the left thigh
+  pulling the right;
+- **top four influences, capped by subtraction** rather than by dropping the
+  fifth. Dropping is discontinuous; subtracting the (N+1)th weight is not, and
+  still lands on exactly N influences for the glTF budget;
+- **gradient-limited relaxation along the mesh edges.** Plain Laplacian passes
+  are diffusion with no anchor: run them long enough and the hand melts into the
+  forearm. Instead each pass only exchanges weight where the local gradient
+  (weight change per metre of surface) exceeds a limit, so flat regions keep the
+  envelope's weights and only the seams move. It stops on its own.
 
-Then capping is by *index*, not by a value threshold: ties at the cut-off value
-let a fifth influence through, and engines accept at most four.
+Measured on the reference asset (164,025 vertices), arm rotated 72 degrees down
+in FK:
 
-Result on the reference asset: 0 unweighted vertices, 0 over four influences,
-every bone populated, 2.2 influences per vertex on average.
+| | old model | envelope model |
+| --- | --- | --- |
+| worst edge strain | +17.2x | +4.7x |
+| edges stretched more than 60% | 1694 | 568 |
+| p99.9 edge-length change | 24.3 mm | 5.8 mm |
+| worst edge-length change | 63.7 mm | 18.8 mm |
+| arm chain's mean weight within 10 cm of the shoulder joint | 0.53 | 0.36 |
+
+0 unweighted vertices, 0 over four influences, every bone populated.
+
+A note on the last row: that ball of vertices contains the sleeve, which *should*
+be arm-driven, so the number cannot go to zero. The tearing is what proves the
+point — a 2 mm edge stretching to 40 mm means two adjacent vertices disagreed
+about which body part they belong to, and no amount of smoothing repairs a
+disagreement that large.
+
+What is left after the change is not a defect but the pose: rotating a sleeve
+seventy degrees away from the side of a torso it is fused to *has* to compress
+the axilla. The worst residual is ~19 mm of edge-length change where the armpit
+fold closes, against ~64 mm before.
 
 ## 4b. Hinge direction is a fact about the body, not a measurement
 
@@ -144,12 +185,63 @@ Two changes:
   geometry cannot drag the joint out of the leg;
 - `enforce_hinge_direction()` guarantees the hinge: the component of the joint's
   bow along the facing direction is clamped to the correct side with a ~2°
-  minimum, while any lateral component (bow legs, knocked knees) is preserved.
-  Correction is a couple of centimetres at most, and it is reported.
+  minimum, **and the knee's lateral bow is removed** so the joint sits on the
+  sagittal plane the hinge actually moves in (see 4d). The correction is a
+  couple of centimetres at most, capped as a fraction of the limb, and it is
+  reported. Elbows keep their lateral component: in a T-pose the arm's chord
+  runs sideways, so flattening it would drop the elbow out of its natural line.
 
 Verified on the reference asset: knees pulled straight toward the hip now give
 `dot(facing) = +0.93…+0.97` (forward) and elbows `-0.86…-0.97` (back), at 25%
 and 45% of the reach. Both were re-checked in a side-view render.
+
+## 4d. Hinges need a *plane*, not just a side
+
+Third field report: *"when I pull a character's foot out and up to create a
+footstep going up a stair, or stepping from the road onto a curb, the knee
+twists outward like a bowleg. Nothing I can do can make it straight... and it
+can make the shin twist around itself like a corkscrew."*
+
+Measured on the reference asset, before the fix, pulling `CTRL_foot` to step
+onto an 18 cm curb:
+
+```
+                              knee sideways   shin roll   thigh roll
+rest                             0.4 cm          0°          0°
+curb  (fwd 18, up 18)            7.3 cm         -3°         -6°
+stair (fwd 30, up 25)           12.1 cm        -11°        -20°
+near-max (fwd 45, up 30)        23.3 cm        -48°        -75°
+```
+
+Cause: a two-bone IK chain bends **in a plane**, and the plane is the one
+containing the hip, the ankle and the pole. The knee sat 3.7 mm laterally off
+the hip→ankle chord — ordinary anatomy (hips are wider than ankles) and normal
+on generated bodies — so the rest bend plane was tilted ~13° outward. The pole
+has to be placed in that tilted plane to keep the rest pose exact (section 5),
+so the calibration baked the tilt into `pole_angle`, and every bend swung the
+knee out along it. Dragging the pole bead then rotated the same plane about the
+chain axis, which at a near-straight chain reads as pure twist — the corkscrew.
+
+Fix, in the skeleton rather than the solver: `enforce_hinge_direction()` removes
+the knee's lateral bow, putting the joint on the sagittal plane, and keeps the
+2° forward pre-bend that tells the IK which way to fold. It moves the joint
+1.9 cm on the reference asset (most of that the pre-bend it already applied), it
+cannot deform the mesh — bind pose is the rest pose — and the weights are
+computed after the move. Same poses after the fix:
+
+```
+                              knee sideways   shin roll   thigh roll
+curb  (fwd 18, up 18)            0.4 cm         +0.4°       +0.7°
+stair (fwd 30, up 25)            0.9 cm         +1.0°       +1.9°
+near-max (fwd 45, up 30)         4.3 cm         +6.9°      +12.0°
+```
+
+The residual at the near-maximum step is the pole's own geometry: it is a fixed
+point 37 cm in front of the knee, so when the leg swings nearly horizontal the
+pole approaches the chain axis and the plane degrades gracefully instead of
+flipping. Rest drift went from 0.19 mm to 0.17 mm, weights are unchanged
+(0 unweighted, 3.09 mean influences), and the pole bead now moves the knee
+4–5 cm across its full 3 cm travel instead of doing nothing.
 
 **Why the tests missed it.** The original test nudged each IK control *sideways*
 as well as inward. A sideways nudge forces the bend into the pole plane and
@@ -258,7 +350,11 @@ Two further details, both found by measurement:
   "which way the character faces" fails on any knee that bows off the frontal
   plane — a bowed knee has no rest-preserving angle at all. The pole is now
   derived from the middle joint's own offset from the root→end chord, which
-  makes the rest pose an exact solution by construction.
+  makes the rest pose an exact solution by construction. That guarantees the
+  rest pose, but it inherits whatever tilt the rest bow had — which is why the
+  knee is first put back on the sagittal plane (section 4d). The result is a
+  pole that is 0% sideways on the reference asset instead of 22–27%, and 0%
+  instead of 85% on a strongly bowed test body.
 
 ### The current rule
 
@@ -279,6 +375,41 @@ at rest, and fails the build if either is exceeded. `test_rest_pose_does_not_
 deform_the_mesh` reproduces the original defect if the calibration is ever
 reverted — verified by re-introducing the old code, which the test catches
 (18.4° twist, 22.6 mm drift on a synthetic character; 257 mm on the real one).
+
+## 5b. Two ways a *re-rig* goes wrong
+
+Both were found while chasing "his right leg bends OK, but his left one bends
+the wrong way". Neither is about the knee joint itself; both corrupt the input
+to the solver.
+
+**The scene's props were rigged as body parts.** With nothing selected, the
+panel fell back to "every mesh in the scene". The reference file also holds a
+2 m icosphere (a leftover marker) and the add-on's own widget meshes, so the
+landmark solve saw a sphere around the character and a second set of "feet".
+Measured: one knee landmark dragged **11.9 cm**, and that leg then folded
+sideways — `dot(facing)` **0.12** on the right while the left stayed at 1.00. A
+lopsided result like that is easy to describe as one leg being broken. The
+fallback now takes the largest mesh by vertex count (the policy the command
+line already used), skips the add-on's own widgets and non-rendering helpers,
+and lists everything it left out in the panel. Explicitly selecting several
+meshes still rigs them all as one character.
+
+**The character turned around.** `align_to_blender` stores the alignment as a
+rotation on the *armature object* and lets the mesh follow as its child, so the
+mesh's own data stays unrotated. Clearing the old rig deleted that armature,
+Blender cleared the parenting, and the mesh snapped back to its unrotated data
+— a full **180.00°** turn with **0.00 mm** residual, measured by fitting a
+rotation between the two files. Re-rigging to pick up a fix therefore moved the
+character, and everything downstream of that (posing, keyframes, camera) was
+built on the wrong orientation. Meshes are now detached with their world
+transform preserved, so a re-rig is idempotent: measured drift **0.00 mm**
+across repeated re-rigs.
+
+**The lesson for `enforce_hinge_direction`.** Moving a knee onto its bend plane
+is only safe when the landmark is trustworthy. A knee measured a quarter of a
+metre off the leg axis is a bad measurement, not a bow-legged character, so the
+flattening move is now capped at 6% of the limb length and the cap firing is
+reported as a warning instead of being applied silently.
 
 ## 6. Control gizmos (custom bone shapes)
 

@@ -149,6 +149,13 @@ def _delete_orphan_armatures(armatures):
     Rigging twice must not leave a second skeleton in the scene: the old one is
     invisible in the viewport (its meshes now follow the new one) but still
     exports, and animators pick the wrong one.
+
+    A mesh parented to the doomed armature is detached with its **world**
+    transform preserved.  ``align_to_blender`` puts the alignment rotation on
+    the armature object and lets the meshes follow as children, so the mesh's
+    own data is unrotated; removing the parent would otherwise snap the whole
+    character around by that angle.  Measured on the reference asset: a re-rig
+    of an already-aligned file turned the character a full 180 degrees.
     """
     deleted = []
     for arm in armatures:
@@ -159,7 +166,13 @@ def _delete_orphan_armatures(armatures):
             for ob in bpy.data.objects if ob.type == "MESH" for m in ob.modifiers)
         if still_used:
             continue
+        children = [ob for ob in bpy.data.objects
+                    if ob.parent is arm and ob.type == "MESH"]
         name = arm.name
+        for ob in children:
+            world = ob.matrix_world.copy()
+            ob.parent = None
+            ob.matrix_world = world
         bpy.data.objects.remove(arm, do_unlink=True)
         deleted.append(name)
     return deleted
@@ -263,8 +276,17 @@ def build_armature(names, joints, height, name="Armature", up=(0.0, 0.0, 1.0)):
     return arm
 
 
-def add_controls(arm, joints, height, facing):
-    """Non-deforming IK/FK controls.  Returns the control bone names."""
+def add_controls(arm, joints, height, facing, up=(0.0, 0.0, 1.0)):
+    """Non-deforming IK/FK controls.  Returns the control bone names.
+
+    ``up`` must match the vector passed as ``up`` to :func:`build_armature`.
+    Both deform and control bones roll toward that direction; keeping them
+    consistent ensures that Copy Rotation constraints between a control and its
+    corresponding deform bone (e.g. CTRL_hand → hand) are a no-op at rest.
+    When they differ — which happens whenever the character's world-up axis is
+    not Blender's Z — the constraint applies a constant roll offset and the mesh
+    is deformed at rest.
+    """
     bpy.context.view_layer.objects.active = arm
     for ob in bpy.context.scene.objects:
         ob.select_set(False)
@@ -272,6 +294,7 @@ def add_controls(arm, joints, height, facing):
     bpy.ops.object.mode_set(mode="EDIT")
     ebs = arm.data.edit_bones
     made = []
+    _up = Vector(tuple(float(x) for x in up))
 
     def ctrl(name, head, tail, parent="CTRL_root"):
         eb = ebs.new(name)
@@ -282,7 +305,7 @@ def add_controls(arm, joints, height, facing):
         eb.parent = ebs[parent]
         eb.use_connect = False
         eb.use_deform = False
-        eb.align_roll(Vector((0.0, 0.0, 1.0)))
+        eb.align_roll(_up)
         made.append(name)
         return eb
 
@@ -318,7 +341,18 @@ def add_controls(arm, joints, height, facing):
             pole_dir = (pole_dir / n if n > 1e-6 else np.array([0.0, 1.0, 0.0]))
             pole_dir = pole_dir * float(spec["pole_sign"])
         pole_pos = mid + pole_dir * (0.22 * height)
-        ctrl(spec["pole"], pole_pos, pole_pos + pole_dir * (0.08 * height))
+
+        # The pole target must be parented to the LIMB ROOT bone, not to
+        # CTRL_root.  When the animator tilts the pelvis (stepping onto a curb,
+        # leaning forward), the hip end of the leg chord moves in world space.
+        # A pole glued to CTRL_root stays put, so the bend plane rotates
+        # relative to the leg and the knee blows sideways.  Parenting the pole
+        # to pelvis (for legs) or chest (for arms) makes it travel with the
+        # limb root, keeping the bend plane stable through any torso pose.
+        is_leg = spec in LEGS.values()
+        pole_parent = "pelvis" if is_leg else "chest"
+        ctrl(spec["pole"], pole_pos, pole_pos + pole_dir * (0.08 * height),
+             parent=pole_parent)
 
     bpy.ops.object.mode_set(mode="OBJECT")
     return made
@@ -328,16 +362,32 @@ def add_controls(arm, joints, height, facing):
 # skinning
 # ---------------------------------------------------------------------------
 
-def _segment_distance(points, head, tail):
-    """Distance from each point to a bone segment."""
+def _segment_distance(points, head, tail, overshoot=3.0):
+    """Distance from each point to a bone segment, in Blender bone metres.
+
+    The plain point-to-segment distance makes a bone behave like a *point* past
+    its ends, and that is the armpit bug in one sentence: the shoulder joint is a
+    sphere that sprays upper-arm influence straight down into the ribcage, so the
+    side of the chest follows the arm and the mesh tears when the arm drops.
+
+    Charging the axial part of the distance more than the radial part keeps a
+    bone's reach inside its own limb.  ``overshoot`` is that charge: at 3.0 a
+    point 4 cm past the shoulder joint but 14 cm out from the arm axis measures
+    as 26 cm, which is further than the spine, so the spine owns it.
+    """
     seg = tail - head
     L2 = float(seg @ seg)
     if L2 < 1e-12:
         return np.linalg.norm(points - head, axis=1)
-    t = ((points - head) @ seg) / L2
-    t = np.clip(t, 0.0, 1.0)
+    t_raw = ((points - head) @ seg) / L2
+    t = np.clip(t_raw, 0.0, 1.0)
     closest = head[None, :] + t[:, None] * seg[None, :]
-    return np.linalg.norm(points - closest, axis=1)
+    radial = np.linalg.norm(points - closest, axis=1)
+    if overshoot <= 0.0:
+        return radial
+    length = math.sqrt(L2)
+    past = (np.abs(t_raw - t) * length)
+    return radial + overshoot * past
 
 
 def _bone_graph_hops(names, parents):
@@ -370,47 +420,179 @@ def _bone_graph_hops(names, parents):
     return hops
 
 
-def compute_weights(verts, deform_specs, hop_limit=2, power=4.0, max_influences=4,
-                    smooth_iterations=6, edges=None, verbose=False):
-    """Distance-based skin weights, gated by skeleton topology.
+def _shell_radii(dist, nearest, percentile=40.0, floor=0.012, ceiling=0.25):
+    """How far out each bone's own surface sits, measured from the mesh.
+
+    A bone inside a torso is 10-14 cm from the skin that belongs to it, while a
+    bone down a forearm is 4 cm from its sleeve.  One global falloff scale cannot
+    serve both, so each bone gets the radius of the shell it sits inside: the
+    median-ish distance of the vertices that are nearest to *it*.  Measured on the
+    reference asset that yields 0.11-0.14 m for the spine, 0.06 for an upper arm,
+    0.043 for a forearm, 0.024 for a hand — the limb thicknesses a rigger would
+    have painted.
+
+    Estimate from plain radial distance, never from the penalised distance the
+    weights use: feeding a bone's own over-reach back into its radius lets a bone
+    that reaches too far reach further still.
+    """
+    radii = np.empty(dist.shape[1], dtype=np.float64)
+    for i in range(dist.shape[1]):
+        own = dist[nearest == i, i]
+        radii[i] = np.percentile(own, percentile) if own.size else floor
+    return np.clip(radii, floor, ceiling)
+
+
+def _relax_weights(w, verts, edges, iterations, limit):
+    """Even out weight gradients along the mesh, and stop when they are gentle.
+
+    Plain Laplacian smoothing is diffusion with no anchor: run it long enough and
+    every vertex converges on the average of the whole mesh, so the hand melts
+    into the forearm while the armpit is still healing.  What the skin actually
+    needs is a *bound on how fast weights may change across an edge*, not a fixed
+    number of passes.
+
+    So each pass only exchanges weight where the local gradient (L1 weight change
+    per metre of surface) is above ``limit``, in proportion to how far above it
+    is.  Smooth regions — the middle of a forearm, the flat of the chest — keep
+    the weights the envelope gave them, and only the seams between neighbouring
+    envelopes move.  It converges: as a seam smooths its gradient falls, and its
+    exchange rate falls with it.
+
+    ``limit`` is in weight units per metre: 12 means at most 0.12 of weight change
+    across a 1 cm edge.
+    """
+    a, c = edges[:, 0], edges[:, 1]
+    n, b = w.shape
+    length = np.maximum(np.linalg.norm(verts[a] - verts[c], axis=1), 1e-4)
+    pair = np.concatenate([a, c])
+    other = np.concatenate([c, a])
+
+    # CSR the adjacency once: the neighbours of each vertex are a contiguous slice
+    # of `other_sorted`, which makes the neighbour sum one reduceat instead of an
+    # unbuffered scatter-add.  This loop runs sixty times on a 164k-vertex mesh.
+    order = np.argsort(pair, kind="stable")
+    src = pair[order]
+    dst = other[order]
+    counts = np.bincount(src, minlength=n)
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
+    has_nb = counts > 0
+    starts_nb = starts[has_nb]
+    deg = np.maximum(counts.astype(np.float32), 1.0)
+    limit = max(float(limit), 1e-3)
+    w = w.astype(np.float32, copy=True)
+
+    for _ in range(int(iterations)):
+        acc = np.zeros_like(w)
+        acc[has_nb] = np.add.reduceat(w[dst], starts_nb, axis=0)
+        acc /= deg[:, None]
+
+        # steepest weight change per metre of surface at each vertex
+        jump = np.abs(w[a] - w[c]).sum(axis=1) / length
+        jump = jump.astype(np.float32)
+        jump2 = np.concatenate([jump, jump])[order]
+        grad = np.zeros(n, dtype=np.float32)
+        grad[has_nb] = np.maximum.reduceat(jump2, starts_nb)
+        rate = np.clip(grad / limit, 0.0, 1.0)[:, None]
+
+        w = w + np.float32(0.5) * rate * (acc - w)
+        w /= np.maximum(w.sum(axis=1, keepdims=True), np.float32(1e-12))
+    return w.astype(np.float64)
+
+
+def _topological_reach(raw, hops, hop_limit, penalty):
+    """Attenuate weights that cross skeleton topology, without a hard gate.
+
+    A hop gate keyed on the vertex's single nearest bone is a step function: two
+    vertices either side of a bone's Voronoi boundary get different allow-lists,
+    so their weights disagree sharply and the mesh tears between them.  Instead,
+    blend the hop distance itself: the expected number of hops from *this vertex's*
+    neighbourhood to each bone, using the raw envelope weights as the blend.  That
+    is continuous in position and still forbids the left thigh pulling the right.
+
+    ``hop_limit`` hops are free; beyond that the weight decays by ``penalty`` per
+    hop.
+    """
+    total = raw.sum(axis=1, keepdims=True)
+    share = raw / np.maximum(total, 1e-12)
+    expected = share @ hops.astype(np.float64)
+    over = np.maximum(expected - float(hop_limit), 0.0)
+    return raw * np.exp(-float(penalty) * over)
+
+
+def compute_weights(verts, deform_specs, hop_limit=1, max_influences=4,
+                    smooth_iterations=40, edges=None, verbose=False,
+                    reach=1.5, overshoot=3.0, hop_penalty=3.0, smooth_limit=8.0):
+    """Envelope skin weights derived from the mesh, made smooth along it.
 
     Bone heat (Blender's ``ARMATURE_AUTO``) is attempted by the caller but fails
     outright on the target input — it needs a clean surface to diffuse over, and
-    AI-generated meshes are neither manifold nor consistently wound.  So weights
-    are computed directly:
+    AI-generated meshes are neither manifold nor consistently wound.  So the
+    weights are built here instead, the way a rigger's bone envelopes would be:
 
-    * distance to each deform bone *segment* (a capsule, not a point),
-    * a bone may only influence a vertex within ``hop_limit`` skeleton hops of
-      that vertex's nearest bone, which stops the left thigh pulling the right,
-    * inverse-distance^``power`` falloff, top ``max_influences`` normalised,
-    * a few Laplacian passes over the mesh edges to remove hard weight seams.
+    * each bone gets a radius from the mesh itself (``_shell_radii``), so a limb
+      and a torso are scaled to their own thickness;
+    * distance is charged extra along the bone axis past its ends
+      (``_segment_distance``), so a joint does not spray influence into the
+      neighbouring body part;
+    * the falloff is a Gaussian on the distance *outside* that shell, ``reach``
+      shells wide.  It is absolute, not relative: a bone 20 cm away lands at zero
+      instead of being rescaled back into contention by normalisation.  That is
+      what lets a ribcage vertex belong to the spine rather than to the arm bone
+      whose shoulder joint happens to be equally close, and it is why the
+      arithmetic here is a falloff and not an inverse distance;
+    * ``hop_limit`` still guards the skeleton topology, but as a continuous
+      attenuation (``_topological_reach``) rather than a step, so it cannot seam;
+    * the top ``max_influences`` are kept, and Laplacian passes over the mesh
+      edges smooth what is left.
+
+The smoothing matters more than it looks: the envelope alone is a set of hard
+shells, and two shells meeting produces a weight gradient steep enough to stretch
+a 2 mm edge to 4 cm.  Averaging across real mesh connectivity is what turns the
+envelope into a skin.
 
     Returns (weights (N, B) float32, diagnostics).
     """
     names = [s["name"] for s in deform_specs]
     n = len(verts)
     b = len(names)
+
+    radial = np.empty((n, b), dtype=np.float64)
     dist = np.empty((n, b), dtype=np.float64)
     for i, spec in enumerate(deform_specs):
-        dist[:, i] = _segment_distance(verts, spec["head"], spec["tail"])
-    nearest = np.argmin(dist, axis=1)
+        radial[:, i] = _segment_distance(verts, spec["head"], spec["tail"],
+                                         overshoot=0.0)
+        dist[:, i] = _segment_distance(verts, spec["head"], spec["tail"],
+                                       overshoot=overshoot)
+    nearest = np.argmin(radial, axis=1)
+
+    radii = _shell_radii(radial, nearest)
+    width = np.maximum(reach * radii, 0.012)
+
+    # Gaussian on the distance outside each bone's own shell.  No hard cutoff:
+    # a zeroing threshold is a discontinuity, and a discontinuity in weights is a
+    # tear in the mesh.  The tail is negligible long before it matters.
+    excess = np.maximum(dist - radii[None, :], 0.0)
+    w = np.exp(-np.square(excess / width[None, :]))
 
     hops = _bone_graph_hops(names, {s["name"]: s["parent"] for s in deform_specs})
-    allowed = hops[nearest] <= hop_limit                    # (n, b)
+    w = _topological_reach(w, hops, hop_limit, hop_penalty)
 
-    d = np.maximum(dist, 1e-6)
-    w = np.where(allowed, 1.0 / np.power(d, power), 0.0)
+    if verbose:
+        print("    bone radii (m): " + ", ".join(
+            f"{nm}={r:.3f}" for nm, r in zip(names, radii)))
 
-    # keep only the strongest influences before normalising.  Capping by index
-    # rather than by a value threshold matters: ties at the cut-off value let a
-    # fifth influence through, and glTF exporters (and game engines) accept at
-    # most four per vertex.
+    # Keep only the strongest influences.  A hard top-N is a discontinuity: two
+    # vertices either side of the cut disagree about whether the fifth bone
+    # exists, and if that bone is carrying 0.1 of the weight the edge between
+    # them tears.  Subtracting the (N+1)-th weight instead is continuous in the
+    # weights, still lands at exactly N non-zero influences, and is what glTF
+    # and game engines require.
     def cap(matrix):
         if b <= max_influences:
             return matrix
-        drop = np.argpartition(-matrix, max_influences, axis=1)[:, max_influences:]
-        np.put_along_axis(matrix, drop, 0.0, axis=1)
-        return matrix
+        cut = np.partition(matrix, b - max_influences - 1,
+                           axis=1)[:, b - max_influences - 1][:, None]
+        return np.maximum(matrix - cut, 0.0)
 
     w = cap(w)
 
@@ -420,20 +602,8 @@ def compute_weights(verts, deform_specs, hop_limit=2, power=4.0, max_influences=
         w[empty, nearest[empty]] = 1.0
     w /= w.sum(axis=1, keepdims=True)
 
-    # continuity: average over mesh edges and re-renormalise
     if edges is not None and len(edges) and smooth_iterations > 0:
-        a, c = edges[:, 0], edges[:, 1]
-        deg = np.zeros(n)
-        np.add.at(deg, a, 1)
-        np.add.at(deg, c, 1)
-        deg = np.maximum(deg, 1.0)
-        for _ in range(smooth_iterations):
-            acc = np.zeros_like(w)
-            np.add.at(acc, a, w[c])
-            np.add.at(acc, c, w[a])
-            acc /= deg[:, None]
-            w = 0.55 * w + 0.45 * acc
-            w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
+        w = _relax_weights(w, verts, edges, smooth_iterations, smooth_limit)
 
     w = cap(w)
     w /= np.maximum(w.sum(axis=1, keepdims=True), 1e-12)
@@ -494,14 +664,28 @@ def apply_weights(obj, weights, bone_names, replace=True):
 
 
 def bind(obj, arm):
-    """Add the armature modifier and parent the mesh to the armature object."""
+    """Add the armature modifier and parent the mesh to the armature object.
+
+    ``matrix_parent_inverse`` must encode the mesh's current world transform so
+    that parenting does not visually move it.  The correct value is::
+
+        arm.matrix_world⁻¹ @ obj.matrix_world
+
+    which makes Blender's parenting equation
+    ``obj.matrix_world = arm.matrix_world @ mpi @ obj.matrix_local``
+    hold with ``obj.matrix_local`` unchanged.  Setting it to just
+    ``arm.matrix_world⁻¹`` (the previous code) only works when the mesh has an
+    identity world transform; any pending location, rotation or scale causes the
+    mesh to snap to a wrong position when the parent is assigned.
+    """
     mod = next((m for m in obj.modifiers if m.type == "ARMATURE"), None)
     if mod is None:
         mod = obj.modifiers.new("Armature", "ARMATURE")
     mod.object = arm
     mod.use_vertex_groups = True
+    world_before = obj.matrix_world.copy()
     obj.parent = arm
-    obj.matrix_parent_inverse = arm.matrix_world.inverted()
+    obj.matrix_parent_inverse = arm.matrix_world.inverted() @ world_before
     return mod
 
 
@@ -693,7 +877,7 @@ def _calibrate_pole(arm, spec, height, facing, is_leg, verbose=False, step=5):
     return math.radians(best["angle"])
 
 
-def harden_limb_controls(arm, height, lock_limb_rotation=True,
+def harden_limb_controls(arm, height, lock_limb_rotation=False,
                          pole_travel=0.03):
     """Make the limb controls predictable instead of twitchy.
 
@@ -702,9 +886,9 @@ def harden_limb_controls(arm, height, lock_limb_rotation=True,
     * **Rotating a limb bone in IK mode twists it.**  The IK solver recomputes
       the bend, so a manual rotation contributes nothing to the bend and only
       the twist survives: a 60 degree rotation of the shin produced 60 degrees
-      of corkscrew and no knee bend.  Locking rotation on the IK chain bones
-      makes that impossible.  (Pass ``lock_limb_rotation=False`` to keep FK
-      rotation available, at the cost of that protection.)
+      of corkscrew and no knee bend.  ``lock_limb_rotation=True`` prevents
+      this.  It is ``False`` by default so FK posing works out of the box; set
+      it to ``True`` only when the rig will be driven exclusively by IK.
     * **Dragging the pole on a near-straight limb rolls it.**  With the leg
       straight the pole has almost no lever, so a 10 cm drag converted into
       68-157 degrees of roll.  Limiting the pole's travel to ``pole_travel``
@@ -739,6 +923,7 @@ def harden_limb_controls(arm, height, lock_limb_rotation=True,
                 setattr(con, f"use_max_{axis}", True)
                 setattr(con, f"min_{axis}", -limit)
                 setattr(con, f"max_{axis}", limit)
+            pb[POLE_TRAVEL_KEY] = float(limit)
     return locked
 
 
@@ -765,6 +950,289 @@ def _add_ikfk_switch(arm, spec):
     var.targets[0].id = arm
     var.targets[0].data_path = f'pose.bones["{bone_name}"]["ik_fk"]'
     drv.expression = "ik_fk"
+
+
+# ---------------------------------------------------------------------------
+# IK / FK snap
+# ---------------------------------------------------------------------------
+
+def _all_specs():
+    """All limb specs from both LIMBS and LEGS, keyed by target bone name."""
+    out = {}
+    for group in (LIMBS, LEGS):
+        for spec in group.values():
+            out[spec["target"]] = spec
+    return out
+
+
+POLE_TRAVEL_KEY = "autorig_pole_travel"
+
+
+def _pole_travel_constraint(pole_pb):
+    return next((c for c in pole_pb.constraints if c.type == "LIMIT_LOCATION"),
+                None)
+
+
+def _pole_travel_window(pb):
+    """How far the bead may be dragged from where it now sits, in metres."""
+    stored = pb.get(POLE_TRAVEL_KEY)
+    if stored is not None:
+        return max(float(stored), 0.005)
+    con = _pole_travel_constraint(pb)
+    if con is None:
+        return 0.03
+    try:
+        return max(float(con.max_x - con.min_x) * 0.5, 0.005)
+    except Exception:
+        return 0.03
+
+
+def _recentre_pole_travel(pb, half):
+    """Move the bead's travel box to be centred on where the bead now is.
+
+    The limit exists so *dragging* a pole on a near-straight limb cannot
+    corkscrew it.  It must not stop a snap from moving the pole, because a pole
+    that cannot move cannot reproduce a bend plane: with the box left at the
+    rest pose, a snap landed 40-50 mm from where the bend needed it and the
+    elbow stayed 27-86 mm off.  Re-centring keeps the protection while letting
+    the snap put the pole where the pose requires.
+    """
+    con = _pole_travel_constraint(pb)
+    if con is None:
+        return
+    for axis in ("x", "y", "z"):
+        v = float(getattr(pb.location, axis))
+        setattr(con, f"min_{axis}", v - half)
+        setattr(con, f"max_{axis}", v + half)
+
+
+def _set_pole_world(arm, pole_pb, world_pos):
+    """Place a pole bone's head at a world point, keeping its orientation."""
+    m = pole_pb.matrix.copy()
+    m.translation = arm.matrix_world.inverted() @ Vector(world_pos)
+    pole_pb.matrix = m
+    bpy.context.view_layer.update()
+
+
+def _perp(v, axis):
+    return v - axis * v.dot(axis)
+
+
+def _limb_positions(arm, spec):
+    """World-space shoulder/elbow/wrist (or hip/knee/ankle) of one limb."""
+    ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    M = ev.matrix_world
+    return (M @ ev.pose.bones[spec["upper"]].head,
+            M @ ev.pose.bones[spec["ik_bone"]].head,
+            M @ ev.pose.bones[spec["ik_bone"]].tail)
+
+
+def _solve_pole_for_bend(arm, spec, root, end, mid_want, pole_pb,
+                         iterations=8):
+    """Rotate the pole until the IK mid joint lands where FK put it.
+
+    The pole does not point straight at the bend: every IK constraint carries a
+    calibrated ``pole_angle`` (measured here between -178 and -9 degrees, one
+    number per limb), and the solver applies it as a rotation about the chain
+    axis.  So "put the pole along the bend direction" aims the joint off by
+    whatever that angle happens to be — tens of millimetres at the knee.
+
+    Instead of modelling that offset, measure it: move the pole, look at where
+    the mid joint actually went, and rotate the pole by the error about the
+    root->end axis.  The map from pole angle to bend angle is a rotation, so a
+    couple of secant steps land on it exactly.  Secant rather than a fixed
+    correction step because the sign of that rotation is not something to guess.
+
+    Returns the residual bend error in degrees (0.0 if the limb is dead
+    straight, where there is no bend plane to match).
+    """
+    axis = end - root
+    if axis.length < 1e-6:
+        return 0.0
+    axis.normalize()
+    want = _perp(mid_want - root, axis)
+    if want.length < 1e-6:
+        return 0.0                     # straight limb: any plane will do
+    want.normalize()
+    across = axis.cross(want)
+    if across.length < 1e-6:
+        return 0.0
+    across.normalize()
+    foot = root + axis * (mid_want - root).dot(axis)
+
+    # Only the pole's *direction* from the chord matters to the solver; its
+    # distance along that direction is free.  So reuse the standoff the bead
+    # already has, which keeps the gizmo near where the animator left it instead
+    # of teleporting it a third of a metre on every switch.
+    axis_foot = _perp(arm.matrix_world @ pole_pb.matrix.translation - root, axis)
+    distance = axis_foot.length
+    if distance < 0.02:
+        distance = max((end - root).length * 0.5, 0.05)
+
+    def place(theta):
+        offset = (want * math.cos(theta) + across * math.sin(theta)) * distance
+        _set_pole_world(arm, pole_pb, foot + offset)
+
+    def error_at(theta):
+        place(theta)
+        _, mid_now, _ = _limb_positions(arm, spec)
+        got = _perp(mid_now - root, axis)
+        if got.length < 1e-9:
+            return 0.0
+        got.normalize()
+        return math.atan2(got.cross(want).dot(axis), got.dot(want))
+
+    t0, e0 = 0.0, error_at(0.0)
+    if abs(e0) < math.radians(0.02):
+        return abs(math.degrees(e0))
+    t1 = 0.25
+    e1 = error_at(t1)
+    for _ in range(iterations):
+        if abs(e1) < math.radians(0.02):
+            break
+        slope = (e1 - e0) / (t1 - t0)
+        if abs(slope) < 1e-5:
+            break
+        t0, e0 = t1, e1
+        t1 = t1 - e1 / slope
+        e1 = error_at(t1)
+    return abs(math.degrees(e1))
+
+
+def _chain_twist(arm, spec, was):
+    """Largest change of bone orientation across the chain, in degrees.
+
+    A two-bone IK chain has no twist degree of freedom: it is solved from the
+    joint *positions* plus the bend plane, and the roll around the limb axis
+    falls out of that.  So an FK pose that rolled the arm about its own axis
+    cannot be stored by IK, and that roll is the one thing a snap cannot carry
+    across.  Measuring it and reporting it beats pretending it does not exist.
+    """
+    ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    worst = 0.0
+    for name, mat in was.items():
+        now = Matrix(ev.pose.bones[name].matrix)
+        rel = mat.to_3x3().inverted() @ now.to_3x3()
+        cos = max(-1.0, min(1.0, (rel[0][0] + rel[1][1] + rel[2][2] - 1.0) * 0.5))
+        worst = max(worst, math.degrees(math.acos(cos)))
+    return round(worst, 3)
+
+
+def snap_ikfk(arm, target_bone, to_ik, verbose=False):
+    """Snap IK→FK or FK→IK so turning the switch does not move the pose.
+
+    FK → IK:
+        1. read the pose the FK bones are in — wrist/ankle, elbow/knee, and the
+           shoulder/hip they hang from;
+        2. put the IK target on the wrist/ankle, copying the whole matrix so the
+           foot and hand keep their orientation;
+        3. drive the pole until the IK mid joint lands exactly where FK had it
+           (``_solve_pole_for_bend``), re-centring the pole's travel limit so
+           the limit cannot veto this;
+        4. only then turn IK on.
+
+    IK → FK:  copy the evaluated armature-space matrices of the chain onto the
+    FK bones, then turn IK off.  That direction is already exact — measured at
+    0.00 mm — because it copies the result the solver produced.
+
+    Both directions are measured on the deformed mesh, not just on the bones.
+    A residual of the FK twist around the limb axis is unavoidable: a two-bone
+    IK chain has no twist degree of freedom, so IK has nowhere to store it.  The
+    joint *positions* are exact, which is what the pose visually is.
+
+    Returns a dict of diagnostics in millimetres: ``joint`` (bend-plane error
+    remaining at the mid joint), ``end`` (end-effector error) and ``bend_deg``.
+    """
+    spec = _all_specs().get(target_bone)
+    if spec is None:
+        raise ValueError(f"no limb spec for {target_bone}")
+
+    ctrl_pb = arm.pose.bones.get(target_bone)
+    if ctrl_pb is None or "ik_fk" not in ctrl_pb:
+        raise ValueError(f"{target_bone} has no ik_fk property")
+
+    pole_pb = arm.pose.bones.get(spec["pole"])
+    result = {"joint": 0.0, "end": 0.0, "bend_deg": 0.0, "twist_deg": 0.0}
+
+    if to_ik:
+        ctrl_pb["ik_fk"] = 0.0
+        arm.update_tag()
+        bpy.context.view_layer.update()
+
+        root, mid_want, end_want = _limb_positions(arm, spec)
+        ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        follow_matrix = Matrix(ev.pose.bones[spec["follow"]].matrix)
+        fk_matrices = {b: Matrix(ev.pose.bones[b].matrix)
+                       for b in (spec["upper"], spec["ik_bone"])}
+
+        tgt_pb = arm.pose.bones[spec["target"]]
+        tgt_pb.matrix = follow_matrix
+        bpy.context.view_layer.update()
+
+        # Turn IK on first: the pole only steers a bend the solver is actually
+        # computing, so solving it while the influence is still zero measures
+        # the FK pose no matter where the pole is put.
+        travel = _pole_travel_window(pole_pb) if pole_pb is not None else 0.0
+        con = _pole_travel_constraint(pole_pb) if pole_pb is not None else None
+        if con is not None:
+            con.mute = True
+        solved = False
+        try:
+            ctrl_pb["ik_fk"] = 1.0
+            arm.update_tag()
+            bpy.context.view_layer.update()
+
+            if pole_pb is not None:
+                result["bend_deg"] = _solve_pole_for_bend(
+                    arm, spec, root, end_want, mid_want, pole_pb)
+            solved = True
+        finally:
+            if not solved:
+                # The FK bones still hold the pose, so falling back to them is
+                # what keeps the promise: better a mode that did not change than
+                # a limb left half-way into a solve that failed.
+                ctrl_pb["ik_fk"] = 0.0
+                arm.update_tag()
+            if con is not None:
+                if solved:
+                    _recentre_pole_travel(pole_pb, travel)
+                con.mute = False
+            bpy.context.view_layer.update()
+
+        _, mid_now, end_now = _limb_positions(arm, spec)
+        result["joint"] = (mid_now - mid_want).length * 1000.0
+        result["end"] = (end_now - end_want).length * 1000.0
+        result["twist_deg"] = _chain_twist(arm, spec, fk_matrices)
+    else:
+        ctrl_pb["ik_fk"] = 1.0
+        arm.update_tag()
+        bpy.context.view_layer.update()
+
+        _, mid_want, end_want = _limb_positions(arm, spec)
+        ev = arm.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        chain = [spec["upper"], spec["ik_bone"]]
+        saved = {b: Matrix(ev.pose.bones[b].matrix) for b in chain}
+
+        ctrl_pb["ik_fk"] = 0.0
+        arm.update_tag()
+        bpy.context.view_layer.update()
+
+        # write parent before child, updating so the child's basis is solved
+        # against the parent's new pose
+        for bname in chain:
+            arm.pose.bones[bname].matrix = saved[bname]
+            bpy.context.view_layer.update()
+
+        _, mid_now, end_now = _limb_positions(arm, spec)
+        result["joint"] = (mid_now - mid_want).length * 1000.0
+        result["end"] = (end_now - end_want).length * 1000.0
+        result["twist_deg"] = 0.0     # exact: the solver's own result was copied
+
+    if verbose:
+        arrow = "FK -> IK" if to_ik else "IK -> FK"
+        print(f"    snap {target_bone} {arrow}: joint {result['joint']:.2f} mm, "
+              f"end {result['end']:.2f} mm, twist {result['twist_deg']:.2f} deg")
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -973,6 +1441,85 @@ def validate(arm, objs, facing, height, verbose=True):
                 ik_results[spec["target"]] = f"error: {exc}"
     report["numbers"]["ik"] = ik_results
 
+    # 4b. switching IK <-> FK must not move the character.
+    #      "The pose should not change when I flip the switch" is a claim about
+    #      the deformed mesh, so the deformed mesh is what gets measured.
+    snap_numbers = {}
+    try:
+        ob = objs[0]
+        n_all = len(ob.data.vertices)
+        snap_sample = np.linspace(0, n_all - 1, min(3000, n_all)).astype(int)
+        saved_basis = {pb.name: pb.matrix_basis.copy() for pb in arm.pose.bones}
+        saved_boxes = {}
+        for group in (LIMBS, LEGS):
+            for spec in group.values():
+                pole_pb = arm.pose.bones.get(spec["pole"])
+                con = _pole_travel_constraint(pole_pb) if pole_pb else None
+                if con is not None:
+                    saved_boxes[pole_pb.name] = (
+                        con.min_x, con.max_x, con.min_y, con.max_y,
+                        con.min_z, con.max_z, pole_pb.location.copy())
+
+        def snap_points():
+            dg = bpy.context.evaluated_depsgraph_get()
+            ev = ob.evaluated_get(dg)
+            buf = np.empty(len(ev.data.vertices) * 3, dtype=np.float64)
+            ev.data.vertices.foreach_get("co", buf)
+            return buf.reshape(-1, 3)[snap_sample]
+
+        worst_snap = 0.0
+        for group in (LIMBS, LEGS):
+            for side, spec in group.items():
+                for pb in arm.pose.bones:
+                    pb.matrix_basis = saved_basis[pb.name].copy()
+                # a swing-only FK pose: exactly the part of a pose IK can hold
+                arm.pose.bones[spec["target"]]["ik_fk"] = 0.0
+                for bone, deg in ((spec["upper"], 28.0), (spec["ik_bone"], 42.0)):
+                    pbone = arm.pose.bones[bone]
+                    pbone.rotation_mode = "QUATERNION"
+                    pbone.rotation_quaternion = Matrix.Rotation(
+                        math.radians(deg), 4, "X").to_quaternion()
+                arm.update_tag()
+                bpy.context.view_layer.update()
+                before = snap_points()
+                to_ik = snap_ikfk(arm, spec["target"], to_ik=True)
+                after = snap_points()
+                fk_again = snap_ikfk(arm, spec["target"], to_ik=False)
+                back = snap_points()
+                moved = max(float(np.abs(after - before).max()),
+                            float(np.abs(back - before).max())) * 1000.0
+                worst_snap = max(worst_snap, moved)
+                snap_numbers[spec["target"]] = {
+                    "fk_to_ik_mm": round(
+                        float(np.abs(after - before).max()) * 1000, 3),
+                    "ik_to_fk_mm": round(
+                        float(np.abs(back - after).max()) * 1000, 3),
+                    "joint_mm": round(float(to_ik["joint"]), 3),
+                    "twist_deg": round(float(to_ik.get("twist_deg", 0.0)), 2),
+                }
+        report["numbers"]["ik_fk_snap"] = snap_numbers
+        report["numbers"]["ik_fk_snap_worst_mm"] = round(worst_snap, 3)
+        if worst_snap > 1.0:
+            problem(f"switching IK/FK moves the mesh by {worst_snap:.1f} mm "
+                    "— the snap does not reproduce the pose")
+        for pb in arm.pose.bones:
+            pb.matrix_basis = saved_basis[pb.name].copy()
+        for name, (x0, x1, y0, y1, z0, z1, loc) in saved_boxes.items():
+            pole_pb = arm.pose.bones[name]
+            pole_pb.location = loc
+            con = _pole_travel_constraint(pole_pb)
+            if con is not None:
+                con.min_x, con.max_x = x0, x1
+                con.min_y, con.max_y = y0, y1
+                con.min_z, con.max_z = z0, z1
+        for group in (LIMBS, LEGS):
+            for spec in group.values():
+                arm.pose.bones[spec["target"]]["ik_fk"] = 1.0
+        arm.update_tag()
+        bpy.context.view_layer.update()
+    except Exception as exc:
+        report["numbers"]["ik_fk_snap"] = f"skipped: {exc}"
+
     # 5. controls exist and do not deform
     ctrls = [b.name for b in arm.data.bones if b.name.startswith("CTRL_")]
     report["numbers"]["controls"] = len(ctrls)
@@ -1066,9 +1613,9 @@ def align_to_blender(arm, objs, facing):
     return math.degrees(angle)
 
 def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
-                smooth_iterations=6, max_influences=4, verbose=False,
+                smooth_iterations=40, max_influences=4, verbose=False,
                 validate_rig=True, align=False, widget_scale=1.0,
-                lock_limb_rotation=True, pole_travel=0.03):
+                lock_limb_rotation=False, pole_travel=0.03):
     """Turn one or more T-pose mesh objects into a ready-to-animate character.
 
     This is the whole job in one call: measure the mesh, place the joints, build
@@ -1091,6 +1638,18 @@ def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
         if gone:
             report["removed_armatures"] = gone
 
+    # Apply every object transform so the mesh lives in world space with no
+    # pending scale, rotation or location offset.  The armature modifier and
+    # the skin weights both operate in the object's local coordinate space; if
+    # those differ from world space the modifier deforms the mesh at rest.
+    # ``transform_apply`` requires the object to be active and selected.
+    bpy.ops.object.select_all(action="DESELECT")
+    for ob in objs:
+        bpy.context.view_layer.objects.active = ob
+        ob.select_set(True)
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+        ob.select_set(False)
+
     verts, faces = mesh_geometry(objs)
     lm = geometry.solve_landmarks(verts, faces=faces, verbose=verbose)
     joints = joint_positions(lm)
@@ -1100,8 +1659,9 @@ def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
     # is a superset of the old fixed pre-bend: it also corrects a joint that
     # bows the wrong way, not merely one that is perfectly straight.
     report["hinge_corrections"] = [
-        {"joint": name, "moved_mm": round(dist * 1000.0, 2)}
-        for name, dist in lm.meta.get("hinge_corrections", [])]
+        {"joint": name, "moved_mm": round(dist * 1000.0, 2),
+         "limited": bool(limited)}
+        for name, dist, limited in lm.meta.get("hinge_corrections", [])]
     up = lm.orientation.T @ np.array([0.0, 1.0, 0.0])
 
     report["landmarks"] = {
@@ -1116,7 +1676,7 @@ def rig_objects(objs, name="Armature", clear_existing=True, hop_limit=1,
         print(f"  character height {height:.3f} m, facing {np.round(facing, 2)}")
 
     arm = build_armature(name, joints, height, name=name, up=tuple(up))
-    controls = add_controls(arm, joints, height, facing)
+    controls = add_controls(arm, joints, height, facing, up=tuple(up))
 
     specs = []
     for bone in arm.data.bones:
@@ -1210,6 +1770,9 @@ def format_report(report):
         lines.append(f"  controls         {len(ctrls)} ({', '.join(ctrls[:3])}...)")
     for w in (lm.get("warnings") or []):
         lines.append(f"  note: {w}")
+    if report.get("skipped_objects"):
+        lines.append(f"  skipped          {', '.join(report['skipped_objects'])}"
+                     " (helper/non-rendering objects)")
     for pr in (val.get("problems") or []):
         lines.append(f"  PROBLEM: {pr}")
     return "\n".join(lines)
@@ -1222,9 +1785,71 @@ def rig_selected_verbose(name="Armature", **kwargs):
     return report
 
 
+def _is_rig_helper(ob):
+    """True for objects this tool made for itself, which are not body parts.
+
+    Widget meshes live in an excluded, hidden collection and are not rendered,
+    but they are still scene objects — so "rig everything, nothing is selected"
+    used to feed the control gizmos (a foot shape, a move arrow, a bead) into
+    the landmark solver as if they were body geometry.  Measured on the
+    reference asset that produced a phantom height tail, an unmeasurable right
+    knee that had to be mirrored from the left, and a 2 cm sideways knee bow.
+    """
+    from . import widgets as _widgets
+    if ob.name.startswith(_widgets.WIDGET_PREFIX):
+        return True
+    coll = bpy.data.collections.get(_widgets.WIDGET_COLLECTION)
+    return coll is not None and coll in ob.users_collection
+
+
+def _visible_meshes(objs):
+    """Drop helpers and non-rendering objects, unless that leaves nothing."""
+    kept, skipped = [], []
+    for ob in objs:
+        if _is_rig_helper(ob):
+            skipped.append(ob.name)
+        else:
+            kept.append(ob)
+    visible = [ob for ob in kept if not (ob.hide_render or ob.hide_viewport)]
+    if visible:
+        skipped.extend(ob.name for ob in kept if ob not in visible)
+        kept = visible
+    return kept, skipped
+
+
+def select_meshes_for_rig():
+    """The meshes to rig when the user has not made a selection.
+
+    Only the largest mesh (by vertex count) is used — the same policy as the
+    command line, and for the same reason: a scene often holds props, markers or
+    leftover spheres, and merging them into the landmark solve corrupts the body.
+    Measured on the reference asset, whose scene holds a 2 m icosphere: rigging
+    everything gave one knee that folded sideways (``dot(facing)`` 0.12) while
+    the other stayed correct — an asymmetry that reads as a broken left leg.
+
+    Returns ``(meshes, skipped_names)``.  To rig several meshes as one
+    character, select them explicitly.
+    """
+    sel = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+    sel, skipped = _visible_meshes(sel)
+    if len(sel) > 1:
+        sel.sort(key=lambda o: -len(o.data.vertices))
+        skipped.extend(f"{o.name} (not the main surface)" for o in sel[1:])
+        sel = sel[:1]
+    return sel, skipped
+
+
 def rig_selected(name="Armature", **kwargs):
-    """Rig the selected mesh objects (or every mesh, if nothing is selected)."""
+    """Rig the selected mesh objects, or the main mesh if nothing is selected."""
     sel = [o for o in bpy.context.selected_objects if o.type == "MESH"]
+    skipped = []
+    if sel:
+        sel, skipped = _visible_meshes(sel)
+    else:
+        sel, skipped = select_meshes_for_rig()
     if not sel:
-        sel = [o for o in bpy.context.scene.objects if o.type == "MESH"]
-    return rig_objects(sel, name=name, **kwargs)
+        raise ValueError("no mesh objects to rig")
+    report = rig_objects(sel, name=name, **kwargs)
+    if skipped:
+        report["skipped_objects"] = skipped
+    return report

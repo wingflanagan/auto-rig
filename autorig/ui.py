@@ -14,6 +14,14 @@ from . import blender_rig
 
 REPORT_KEY = "autorig_report_json"
 
+# Maps each IK control bone name to a human-readable label for the panel.
+_LIMB_LABELS = {
+    "CTRL_hand.L":  "Left hand",
+    "CTRL_hand.R":  "Right hand",
+    "CTRL_foot.L":  "Left foot",
+    "CTRL_foot.R":  "Right foot",
+}
+
 
 def _report(context):
     """The last rig report, parsed from JSON.
@@ -65,15 +73,19 @@ class AutoRigSettings(PropertyGroup):
         description="Rotate the character to face -Y with the feet on Z=0. "
                     "Off by default so your asset is not moved")
     smooth_iterations: FloatProperty(
-        name="Weight Smoothing", default=6.0, min=0.0, max=40.0, step=1.0,
-        description="Laplacian passes over the skin weights. Higher is softer "
-                    "but can bleed influences across a joint")
+        name="Weight Smoothing", default=40.0, min=0.0, max=200.0, step=10.0,
+        description="How hard to even out the weight gradient left by the bone "
+                    "envelopes. Only regions whose weights change too fast for "
+                    "the surface are touched, so the hands and feet keep their "
+                    "definition. Higher is softer; 0 ships the raw envelopes")
     lock_limb_rotation: BoolProperty(
-        name="Lock Limb Rotation", default=True,
-        description="Stop the shin/forearm/thigh/upper arm from being rotated "
-                    "by hand. With IK active a manual rotation only twists the "
-                    "limb (corkscrew) instead of bending it. Turn this off if "
-                    "you want to pose those bones in FK mode")
+        name="Lock Limb Rotation", default=False,
+        description="Prevent direct rotation of shin/forearm bones. "
+                    "In IK mode those bones are driven by the IK target, so "
+                    "rotating them by hand only twists the limb (corkscrew). "
+                    "OFF by default so FK posing works out of the box. "
+                    "Turn ON only if you are exclusively using IK and the "
+                    "accidental-twist problem bothers you")
     widget_scale: FloatProperty(
         name="Control Size", default=1.0, min=0.3, max=3.0, step=10,
         description="Size of the control gizmos. Raise it if the handles are "
@@ -99,12 +111,19 @@ class AUTORIG_OT_rig(Operator):
     def execute(self, context):
         s = context.scene.autorig
         sel = [o for o in context.selected_objects if o.type == "MESH"]
-        if not sel:
-            sel = [o for o in context.scene.objects if o.type == "MESH"]
+        skipped = []
+        if sel:
+            sel, skipped = blender_rig._visible_meshes(sel)
+        else:
+            sel, skipped = blender_rig.select_meshes_for_rig()
             if not sel:
                 self.report({"ERROR"}, "No mesh in the scene to rig")
                 return {"CANCELLED"}
-            self.report({"INFO"}, "Nothing selected — rigging every mesh in the scene")
+            self.report({"INFO"},
+                        f"Nothing selected — rigging the main mesh, {sel[0].name}")
+        if skipped:
+            self.report({"INFO"},
+                        "not rigged: " + ", ".join(str(s) for s in skipped))
 
         if context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
@@ -123,6 +142,8 @@ class AUTORIG_OT_rig(Operator):
             self.report({"ERROR"}, f"Auto-rig failed: {exc}")
             return {"CANCELLED"}
 
+        if skipped:
+            report["skipped_objects"] = skipped
         _store_report(context, report)
         if not report.get("ok"):
             self.report({"WARNING"},
@@ -136,7 +157,7 @@ class AUTORIG_OT_rig(Operator):
 
 
 class AUTORIG_OT_ikfk(Operator):
-    """Switch one limb between IK (1) and FK (0)"""
+    """Switch one limb between IK (1) and FK (0), snapping the pose so it doesn't jump"""
     bl_idname = "autorig.ik_fk"
     bl_label = "IK/FK Switch"
     bl_options = {"REGISTER", "UNDO"}
@@ -144,21 +165,36 @@ class AUTORIG_OT_ikfk(Operator):
     limb: StringProperty()
     value: FloatProperty(default=1.0, min=0.0, max=1.0)
 
+    @classmethod
+    def poll(cls, context):
+        return True
+
     def execute(self, context):
         arm = context.object if context.object and context.object.type == "ARMATURE" \
             else next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
         if arm is None:
-            self.report({"ERROR"}, "No armature")
+            self.report({"ERROR"}, "No armature in scene")
             return {"CANCELLED"}
         pb = arm.pose.bones.get(self.limb)
         if pb is None or "ik_fk" not in pb:
-            self.report({"ERROR"}, f"{self.limb} has no IK/FK switch")
+            self.report({"ERROR"}, f"{self.limb} has no IK/FK switch — re-rig the character")
             return {"CANCELLED"}
-        pb["ik_fk"] = self.value
-        # a driven property only re-evaluates after the ID is tagged, which is
-        # exactly what a panel click should guarantee
-        arm.update_tag()
-        context.view_layer.update()
+        try:
+            from . import blender_rig
+            info = blender_rig.snap_ikfk(arm, self.limb, to_ik=bool(self.value >= 0.5))
+        except Exception as exc:
+            # Do NOT fall back to a bare mode switch: that is precisely the pose
+            # jump this operator exists to prevent, and the animator would get a
+            # mangled frame plus a warning instead of an unchanged pose.
+            import traceback
+            traceback.print_exc()
+            self.report({"ERROR"},
+                        f"Snap failed, mode left unchanged: {exc}")
+            return {"CANCELLED"}
+        if info.get("joint", 0.0) > 1.0 or info.get("end", 0.0) > 1.0:
+            self.report({"WARNING"},
+                        f"Switched with {info['joint']:.1f} mm at the joint, "
+                        f"{info['end']:.1f} mm at the wrist/ankle")
         return {"FINISHED"}
 
 
@@ -172,6 +208,10 @@ class AUTORIG_OT_widget_scale(Operator):
     bl_idname = "autorig.widget_scale"
     bl_label = "Resize Controls"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return True
 
     def execute(self, context):
         from . import widgets as wgt
@@ -192,6 +232,10 @@ class AUTORIG_OT_select_controls(Operator):
     bl_idname = "autorig.select_controls"
     bl_label = "Select Controls"
     bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return True
 
     def execute(self, context):
         arm = context.object if context.object and context.object.type == "ARMATURE" \
@@ -253,6 +297,10 @@ class AUTORIG_OT_key_controls(Operator):
     bl_label = "Key All Controls"
     bl_options = {"REGISTER", "UNDO"}
 
+    @classmethod
+    def poll(cls, context):
+        return True
+
     def execute(self, context):
         arm = context.object if context.object and context.object.type == "ARMATURE" \
             else next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
@@ -286,34 +334,55 @@ class AUTORIG_PT_panel(Panel):
     bl_region_type = "UI"
     bl_category = "Auto-Rig"
 
+    # Stay visible in Object Mode (for rigging) and Pose Mode (for posing).
+    # Without an explicit poll, the N-panel hides the tab the moment the user
+    # switches into Pose Mode, which is exactly when the IK/FK controls matter.
+    @classmethod
+    def poll(cls, context):
+        return context.mode in {"OBJECT", "EDIT_ARMATURE", "POSE"}
+
     def draw(self, context):
         layout = self.layout
         s = context.scene.autorig
+        mode = context.mode
 
         # the version is visible so "am I running the build with the fix in it?"
         # is answerable from inside Blender instead of by guessing
         layout.label(text=f"Auto-Rig v{_version()}", icon="INFO")
 
-        col = layout.column(align=True)
-        col.prop(s, "armature_name")
-        col.prop(s, "clear_existing")
-        col.prop(s, "align_blender")
-        col.prop(s, "hop_limit")
-        col.prop(s, "smooth_iterations")
-        col.prop(s, "widget_scale")
-        col.prop(s, "lock_limb_rotation")
+        # ------------------------------------------------------------------
+        # Rig-build settings — only shown outside Pose Mode so they don't
+        # clutter the panel while the animator is posing.
+        # ------------------------------------------------------------------
+        if mode != "POSE":
+            col = layout.column(align=True)
+            col.prop(s, "armature_name")
+            col.prop(s, "clear_existing")
+            col.prop(s, "align_blender")
+            col.prop(s, "hop_limit")
+            col.prop(s, "smooth_iterations")
+            col.prop(s, "widget_scale")
+            col.prop(s, "lock_limb_rotation")
 
-        layout.separator()
-        row = layout.row()
-        row.scale_y = 1.6
-        row.operator("autorig.rig", icon="ARMATURE_DATA")
+            layout.separator()
+            row = layout.row()
+            row.scale_y = 1.6
+            row.operator("autorig.rig", icon="ARMATURE_DATA")
 
-        row = layout.row(align=True)
-        row.operator("autorig.widget_scale", icon="FULLSCREEN_ENTER")
-        row.operator("autorig.select_controls", icon="RESTRICT_SELECT_OFF")
+            row = layout.row(align=True)
+            row.operator("autorig.widget_scale", icon="FULLSCREEN_ENTER")
+            row.operator("autorig.select_controls", icon="RESTRICT_SELECT_OFF")
 
-        # --- animation state, so "am I actually keying anything?" is visible
-        arm = next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
+        # ------------------------------------------------------------------
+        # Animation state — always visible so the animator can key at any time
+        # ------------------------------------------------------------------
+        # In Pose Mode context.object IS the armature; fall back to scene
+        # search otherwise.  Using the wrong object reference is what causes
+        # arm.pose.bones to throw and silently kill the rest of draw().
+        if mode == "POSE" and context.object and context.object.type == "ARMATURE":
+            arm = context.object
+        else:
+            arm = next((o for o in context.scene.objects if o.type == "ARMATURE"), None)
         curves, frames = action_summary(arm)
         abox = layout.box()
         if curves == 0:
@@ -330,57 +399,98 @@ class AUTORIG_PT_panel(Panel):
             if frames and frames[-1] > end:
                 abox.label(text=f"keys go past frame_end ({end:.0f})", icon="ERROR")
         r = abox.row(align=True)
-        r.operator("autorig.key_controls", icon="KEYFRAME_INSERT")
+        try:
+            r.operator("autorig.key_controls", icon="KEYFRAME_INSERT")
+        except Exception:
+            r.label(text="Key Controls unavailable")
 
+        # ------------------------------------------------------------------
+        # IK / FK status — always visible; reads live values from the rig
+        # ------------------------------------------------------------------
+        layout.separator()
+        layout.label(text="IK / FK", icon="ARMATURE_DATA")
+
+        if arm is None:
+            layout.label(text="No armature in scene", icon="INFO")
+        else:
+            try:
+                self._draw_ikfk(layout, arm)
+            except Exception as e:
+                layout.label(text=f"IK/FK error: {e}", icon="ERROR")
+
+        # ------------------------------------------------------------------
+        # Rig quality numbers — only when a report exists
+        # ------------------------------------------------------------------
         rep = _report(context)
-        if not rep:
-            layout.label(text="Put a T-pose character in the scene", icon="INFO")
-            return
+        if rep and mode != "POSE":
+            layout.separator()
+            box = layout.box()
+            lm = rep.get("landmarks", {})
+            ok = rep.get("ok")
+            box.label(text="Ready to animate" if ok else "Built with warnings",
+                      icon="CHECKMARK" if ok else "ERROR")
+            if lm:
+                box.label(text=f"Height {lm.get('height_m')} m")
+                box.label(text=f"Joints measured "
+                               f"{lm.get('measured_joints')}/{lm.get('total_joints')}")
+                conf = lm.get("orientation_confidence")
+                if conf is not None:
+                    box.label(text=f"Orientation confidence {conf:.2f}")
 
-        layout.separator()
-        box = layout.box()
-        lm = rep.get("landmarks", {})
-        ok = rep.get("ok")
-        box.label(text="Ready to animate" if ok else "Built with warnings",
-                  icon="CHECKMARK" if ok else "ERROR")
-        if lm:
-            box.label(text=f"Height {lm.get('height_m')} m")
-            box.label(text=f"Joints measured "
-                           f"{lm.get('measured_joints')}/{lm.get('total_joints')}")
-            conf = lm.get("orientation_confidence")
-            if conf is not None:
-                box.label(text=f"Orientation confidence {conf:.2f}")
+            w = rep.get("weights") or {}
+            if w:
+                first = next(iter(w.values()))
+                box.label(text=f"Unweighted verts {first.get('unweighted_vertices')}")
+                box.label(text=f"Max influences {first.get('max_influences_used')}")
 
-        w = rep.get("weights") or {}
-        if w:
-            first = next(iter(w.values()))
-            box.label(text=f"Unweighted verts {first.get('unweighted_vertices')}")
-            box.label(text=f"Max influences {first.get('max_influences_used')}")
+            val = rep.get("validation") or {}
+            nums = val.get("numbers") or {}
+            if nums.get("spine_rotation_moves_mesh_m") is not None:
+                box.label(
+                    text=f"Deform test {nums['spine_rotation_moves_mesh_m']:.3f} m")
+            if nums.get("rest_mesh_drift_mm") is not None:
+                box.label(text=f"Rest drift {nums['rest_mesh_drift_mm']:.2f} mm")
 
-        val = rep.get("validation") or {}
-        nums = val.get("numbers") or {}
-        if nums.get("spine_rotation_moves_mesh_m") is not None:
-            box.label(text=f"Deform test {nums['spine_rotation_moves_mesh_m']:.3f} m")
-        if nums.get("rest_mesh_drift_mm") is not None:
-            box.label(text=f"Rest drift {nums['rest_mesh_drift_mm']:.2f} mm")
+            for p in (lm.get("warnings") or [])[:4]:
+                box.label(text=p, icon="INFO")
+            for p in (val.get("problems") or [])[:6]:
+                box.label(text=p, icon="ERROR")
 
-        for p in (lm.get("warnings") or [])[:4]:
-            box.label(text=p, icon="INFO")
-        for p in (val.get("problems") or [])[:6]:
-            box.label(text=p, icon="ERROR")
+    # ------------------------------------------------------------------
+    # IK/FK row helper
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _draw_ikfk(layout, arm):
+        """Draw one row per limb showing its current mode and a single toggle button.
 
-        layout.separator()
+        The active mode is shown as a text label.  Only the *other* mode is
+        shown as a button.  This avoids the disabled/depress rendering trap
+        where a greyed-out or depressed button looks like nothing is there.
+        """
         col = layout.column(align=True)
-        col.label(text="IK / FK per limb")
-        for limb in ("CTRL_hand.L", "CTRL_hand.R", "CTRL_foot.L", "CTRL_foot.R"):
+        for bone_name, label in _LIMB_LABELS.items():
+            pb = arm.pose.bones.get(bone_name)
             row = col.row(align=True)
-            row.label(text=limb.replace("CTRL_", ""))
-            op = row.operator("autorig.ik_fk", text="IK")
-            op.limb = limb
-            op.value = 1.0
-            op = row.operator("autorig.ik_fk", text="FK")
-            op.limb = limb
-            op.value = 0.0
+            row.label(text=label)
+
+            if pb is None or "ik_fk" not in pb:
+                row.label(text="not rigged")
+                continue
+
+            is_ik = float(pb.get("ik_fk", 1.0)) >= 0.5
+
+            if is_ik:
+                # Currently IK — show mode label, then button to switch to FK
+                row.label(text="IK")
+                op = row.operator("autorig.ik_fk", text="→ FK")
+                op.limb = bone_name
+                op.value = 0.0
+            else:
+                # Currently FK — show mode label, then button to switch to IK
+                row.label(text="FK")
+                op = row.operator("autorig.ik_fk", text="→ IK")
+                op.limb = bone_name
+                op.value = 1.0
 
 
 classes = (AutoRigSettings, AUTORIG_OT_rig, AUTORIG_OT_ikfk,

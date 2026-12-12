@@ -93,8 +93,10 @@ def parse_args(argv):
                     help="keep existing vertex groups / armature modifiers")
     ap.add_argument("--hop-limit", type=int, default=1,
                     help="how far along the skeleton weights may reach (1-3)")
-    ap.add_argument("--smooth", type=int, default=6,
-                    help="weight smoothing passes (0-40)")
+    ap.add_argument("--smooth", type=int, default=40,
+                    help="weight smoothing passes (0-200). The pass count is a "
+                         "cap: smoothing stops early wherever the weights are "
+                         "already gentle enough")
     ap.add_argument("--json", default="", help="write the full report as JSON here")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--install-addon", action="store_true",
@@ -161,7 +163,7 @@ def install_addon():
         print("    [sys.modules.pop(m) for m in list(sys.modules)"
               " if m == 'autorig' or m.startswith('autorig.')]")
         print("    addon_utils.enable('autorig', default_set=True)")
-        print("\nThe panel shows the version (currently 0.2.0), so you can"
+        print("\nThe panel shows the version it is running, so you can"
               " confirm which build is loaded.")
     else:
         print("Start Blender and open the Auto-Rig tab.")

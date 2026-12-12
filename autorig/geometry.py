@@ -829,8 +829,9 @@ def _robust_extent(values, tail_frac=0.005, thin_factor=0.08, min_tail=8):
     return lo, hi, clipped
 
 
-def enforce_hinge_direction(joints, facing, min_bow_frac=0.020):
-    """Guarantee knees bow forward and elbows bow backward.
+def enforce_hinge_direction(joints, facing, min_bow_frac=0.020,
+                            knee_flat_frac=0.12):
+    """Guarantee knees bow forward and elbows bow backward — in that plane.
 
     A human knee and elbow are hinges: the knee's mid-joint travels toward the
     facing direction when the foot is pulled up (a squat), and the elbow's
@@ -840,13 +841,30 @@ def enforce_hinge_direction(joints, facing, min_bow_frac=0.020):
     fallback landmark can leave the joint bowing the wrong way, and an IK solver
     will faithfully bend whatever way it is told.
 
-    So the bow is corrected here, minimally: the component along the facing
-    direction is clamped to the anatomically correct side with a small minimum,
-    while any lateral component (bow legs, knocked knees) is preserved.  The
-    correction is deliberately small — a couple of centimetres at most — because
-    it is only there to define which side the joint bends toward.
+    A knee also has to bend in a *plane*, not just toward a side.  A knee that
+    sits laterally off the hip->ankle chord (bow legs, knock knees — normal on
+    real and AI-generated bodies alike) tilts that plane, and the IK pole has to
+    be placed in the tilted plane to keep the rest pose exact, which leaves no
+    pole angle that bends the knee straight ahead: a 45 cm step then swings the
+    knee ~25 cm sideways and rolls the thigh 75 deg.  So for the knee the
+    lateral component of the bow is removed here, putting the joint back on the
+    sagittal plane the hinge actually moves in.  The lateral part of the move is
+    sub-centimetre on real bodies (3.7 mm on the reference asset; the reported
+    distance also includes the forward pre-bend below).  It cannot deform the
+    mesh — it changes where the joint is, not the bind pose.
 
-    Returns the list of joints that were moved.
+    ``knee_flat_frac`` caps that move as a fraction of the chord.  The cap is
+    intentionally generous (12% of the limb length, ~6 cm on a 1.7 m figure):
+    typical AI-generated geometry has bow-legs in the 2–5 cm range and they
+    must be fully corrected, while a wildly wrong landmark (10+ cm) is
+    truncated rather than blindly moved.
+
+    Elbows keep their lateral component: in a T-pose the arm's chord runs
+    sideways, so flattening it would drop the elbow out of its natural line.
+
+    Returns ``(joint, moved_metres, was_limited)`` for every joint that moved;
+    ``was_limited`` is True when the cap stopped the flattening, which means the
+    landmark is suspect and the caller should say so.
     """
     fwd = np.asarray(facing, dtype=float)
     n = np.linalg.norm(fwd)
@@ -855,9 +873,9 @@ def enforce_hinge_direction(joints, facing, min_bow_frac=0.020):
     fwd = fwd / n
 
     fixed = []
-    for base, sign, root_key, end_key in (
-            ("knee", 1.0, "hip", "ankle"),
-            ("elbow", -1.0, "shoulder", "wrist")):
+    for base, sign, root_key, end_key, flatten in (
+            ("knee", 1.0, "hip", "ankle", True),
+            ("elbow", -1.0, "shoulder", "wrist", False)):
         for side in ("L", "R"):
             mid_key = f"{base}.{side}"
             r_key, e_key = f"{root_key}.{side}", f"{end_key}.{side}"
@@ -880,14 +898,34 @@ def enforce_hinge_direction(joints, facing, min_bow_frac=0.020):
             off = mid - (root + chord_n * float((mid - root) @ chord_n))
             lateral = off - f * float(off @ f)
             along = sign * float(off @ f)          # positive = correct side
-            if along >= min_bow_frac * chord_len:
-                continue                            # already leaning correctly
             bow = min_bow_frac * chord_len          # ~2 degrees on a limb
+            limited = False
+
+            if flatten:
+                # Remove the lateral bow, but move the joint by at most
+                # ``knee_flat_frac`` of the chord.  The cap bounds the
+                # *displacement*, not the residue: a knee landmark that is 25 cm
+                # out is a bad measurement, and dragging it to the midline would
+                # wreck the leg to satisfy a number.
+                cap = knee_flat_frac * chord_len
+                nlat = float(np.linalg.norm(lateral))
+                limited = nlat > cap
+                if nlat > 1e-9:
+                    # keep only what lies beyond the cap: zero when the bow is
+                    # small enough to remove outright, else remove `cap` of it
+                    lateral = lateral * (max(0.0, nlat - cap) / nlat)
+
+            if (not flatten and along >= bow
+                    and float(np.linalg.norm(lateral)) < 1e-9):
+                continue                            # already leaning correctly
+
             new_mid = (root + chord_n * float((mid - root) @ chord_n)
-                       + lateral + f * (sign * bow))
+                       + lateral + f * (sign * max(along, bow)))
             moved = float(np.linalg.norm(new_mid - mid))
+            if moved < 1e-6:
+                continue
             joints[mid_key] = new_mid
-            fixed.append((mid_key, round(moved, 4)))
+            fixed.append((mid_key, round(moved, 4), bool(limited)))
     return fixed
 
 
@@ -1226,9 +1264,13 @@ def solve_landmarks(vertices, weights=None, faces=None, orientation=None,
     # Run last so symmetry repair cannot reintroduce a wrong-way joint.
     fwd_canonical = np.array([0.0, 0.0, 1.0])      # canonical +Z is forward
     hinge_fixed = enforce_hinge_direction(joints, fwd_canonical)
-    for name, dist in hinge_fixed:
-        warnings.append("%s: bow corrected %.1f mm so it bends the right way"
-                        % (name, dist * 1000.0))
+    for name, dist, limited in hinge_fixed:
+        warnings.append("%s: hinge joint moved %.1f mm so it bends the "
+                        "right way in the right plane" % (name, dist * 1000.0))
+        if limited:
+            warnings.append("%s: the joint sits too far off the limb axis to put "
+                            "on its bend plane; it was moved part of the way "
+                            "only — check that this landmark was measured" % name)
 
     meta = {
         "height": h, "x_midline": x0, "crotch_y": crotch_y, "arm_y": arm_y,
